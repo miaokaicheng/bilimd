@@ -69,8 +69,9 @@ pub struct NavInfo {
 }
 
 /// 从 Netscape cookies.txt 文本拼出 `name=value; ` 形式的 Cookie 请求头，只取 bilibili 域行。
-/// 行格式为 7 列制表符分隔（域名、域匹配、路径、安全、过期、名、值），第 1 列域名、第 6/7 列名值；
-/// 注释行与字段不足的行直接跳过。
+/// 行格式为 7 列制表符分隔（域名、域匹配、路径、安全、过期、名、值），第 1 列域名、第 6/7 列名值。
+/// 导出工具把 HttpOnly 的 Cookie（SESSDATA/bili_jct 在 B 站均为 HttpOnly）写成 `#HttpOnly_` 前缀行，
+/// 该前缀需先剥掉再按普通行解析；其余注释行与字段不足的行跳过。
 ///
 /// @param text cookies.txt 全文
 /// @return 拼接后的 Cookie 头；没有可用的 bilibili 域条目时返回 None
@@ -78,18 +79,26 @@ pub struct NavInfo {
 /// @date 2026-12-27 15:07:36
 /// @update mkc
 /// @updateDate 2026-12-27 15:16:02
+/// @update mkc
+/// @updateDate 2026-12-27 13:31:21
 pub fn parse_netscape_cookie_header(text: &str) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
+            continue;
+        }
+        let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        if line.starts_with('#') {
             continue;
         }
         let fields: Vec<&str> = line.split('\t').collect();
         if fields.len() < 7 {
             continue;
         }
-        if !fields[0].contains("bilibili") {
+        // 域按后缀匹配且要求点边界：`.bilibili.com`/`www.bilibili.com` 命中，`fakebilibili.com` 不命中
+        let domain = fields[0].trim_start_matches('.');
+        if domain != "bilibili.com" && !domain.ends_with(".bilibili.com") {
             continue;
         }
         parts.push(format!("{}={}", fields[5], fields[6]));
@@ -284,16 +293,29 @@ mod tests {
     }
 
     #[test]
-    fn cookie_header_skips_comments_and_foreign_domains() {
-        // #HttpOnly_ 前缀行同样以 # 开头被跳过；字段不足的行也跳过
+    fn cookie_header_includes_httponly_and_skips_foreign_domains() {
+        // SESSDATA 是 HttpOnly，导出为 #HttpOnly_ 前缀行，剥前缀后必须解析进来；
+        // 非 bilibili 后缀域与伪域（fakebilibili.com）、字段不足行跳过
         let text = "# Netscape HTTP Cookie File\n\
-            #HttpOnly_.bilibili.com\tTRUE\t/\tFALSE\t1900000000\thttp_only\tshould_not_appear\n\
-            .bilibili.com\tTRUE\t/\tFALSE\t1900000000\tSESSDATA\tabc123\n\
+            #HttpOnly_.bilibili.com\tTRUE\t/\tFALSE\t1900000000\tSESSDATA\tabc123\n\
+            .bilibili.com\tTRUE\t/\tFALSE\t1900000000\tbili_jct\tdfg456\n\
             .example.com\tTRUE\t/\tFALSE\t1900000000\tevil\tshould_not_appear\n\
-            .bilibili.com\tTRUE\t/\tFALSE\t1900000000\tbili_jit\tdef456\n\
+            fakebilibili.com\tTRUE\t/\tFALSE\t1900000000\tspoof\tshould_not_appear\n\
             short\tline\n";
         let h = super::parse_netscape_cookie_header(text).unwrap();
-        assert_eq!(h, "SESSDATA=abc123; bili_jit=def456");
+        assert_eq!(h, "SESSDATA=abc123; bili_jct=dfg456");
+    }
+
+    #[test]
+    fn cookie_header_mixed_plain_and_httponly_file() {
+        // 导出文件常见普通行与 HttpOnly 行混排；子域与裸域形式均命中
+        let text = "# Netscape HTTP Cookie File\n\
+            www.bilibili.com\tFALSE\t/\tFALSE\t0\tDedeUserID\t123\n\
+            #HttpOnly_.bilibili.com\tTRUE\t/\tFALSE\t0\tbili_jct\tccc\n\
+            bilibili.com\tTRUE\t/\tFALSE\t0\tbuvid3\tbbb\n\
+            # comment line\n";
+        let h = super::parse_netscape_cookie_header(text).unwrap();
+        assert_eq!(h, "DedeUserID=123; bili_jct=ccc; buvid3=bbb");
     }
 
     #[test]

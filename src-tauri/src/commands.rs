@@ -81,8 +81,8 @@ pub async fn list_pages(state: State<'_, AppState>, bvid: String) -> Result<Vec<
 /// @param out_dir 专辑目录绝对路径
 /// @param pages 勾选页码（至少一个）
 /// @param multi_part 视频是否多分P（前端按探测到的总页数传，非勾选数）
-/// @param convert_mp3 下载成功后是否转码 mp3；None 视为 false
-/// @param video 是否视频模式（mp4）；None 视为 false；视频模式下转码参数无意义由前端禁用
+/// @param convert_mp3 下载成功后是否转码 mp3；None 视为 false；视频模式下强制按 false 处理
+/// @param video 是否视频模式（mp4）；None 视为 false；mp4 无需转码，此模式恒不转 mp3
 /// @return 新任务 id 列表
 /// @throws String 未勾选任何分P
 /// @author mkc
@@ -91,6 +91,8 @@ pub async fn list_pages(state: State<'_, AppState>, bvid: String) -> Result<Vec<
 /// @updateDate 2026-12-27 11:53:10
 /// @update mkc
 /// @updateDate 2026-12-27 15:11:26
+/// @update mkc
+/// @updateDate 2026-12-27 13:31:21
 #[tauri::command]
 pub async fn enqueue(
     state: State<'_, AppState>,
@@ -107,11 +109,13 @@ pub async fn enqueue(
     }
     let dir = PathBuf::from(&out_dir);
     let video = video.unwrap_or(false);
+    // mp4 无需转码：视频模式强制不转 mp3，不信任前端可能残留的转码开关
+    let convert_mp3 = if video { false } else { convert_mp3.unwrap_or(false) };
     let archived = read_archive_set(&dir.join(archive_file_name(video)));
     let cookies = settings::load().cookie_path.map(PathBuf::from);
     let ids = state.queue.enqueue(
         &bvid, &album_title, &dir, &pages, &archived, multi_part,
-        convert_mp3.unwrap_or(false), video, cookies,
+        convert_mp3, video, cookies,
     );
     Ok(EnqueueResult { task_ids: ids })
 }
