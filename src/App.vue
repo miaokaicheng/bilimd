@@ -26,7 +26,45 @@ const pages = ref<PageInfo[]>([]);
 const checked = ref<Set<number>>(new Set());
 const probedBvid = ref('');
 const tasks = ref<TaskView[]>([]);
+/** 页码 → 最近一次进度百分比，仅下载中当前页展示用 */
+const pageProgress = ref<Map<number, number>>(new Map());
+/** 任务 id → 当前正在下载的分P页码（来自进度事件的 page 字段） */
+const downloadingPage = ref<Map<number, number>>(new Map());
 let unsubs: (() => void)[] = [];
+
+/**
+ * 分P行内状态：按任务状态映射到每个勾选页，下载中任务的当前页附带百分比。
+ * 页级状态由事件流推导，后端不单独存储页面状态。
+ *
+ * @return 页码 → { 行底色类, 右侧状态文案 }；无任务覆盖的页码不在表内
+ * @author mkc
+ * @date 2026-12-27 12:36:35
+ */
+const pageStatus = computed(() => {
+	const m = new Map<number, { cls: string; text: string }>();
+	for (const t of tasks.value) {
+		const active = downloadingPage.value.get(t.id);
+		for (const p of t.pages) {
+			if (t.state === 'downloading') {
+				if (p === active) {
+					const pct = pageProgress.value.get(p);
+					m.set(p, { cls: 'st-downloading', text: pct != null ? `下载中 ${pct.toFixed(0)}%` : '下载中' });
+				} else {
+					m.set(p, { cls: 'st-queued', text: '等待' });
+				}
+			} else if (t.state === 'pending') {
+				m.set(p, { cls: 'st-queued', text: '等待' });
+			} else if (t.state === 'done') {
+				m.set(p, { cls: 'st-done', text: '已完成' });
+			} else if (t.state === 'failed') {
+				m.set(p, { cls: 'st-failed', text: '失败' });
+			} else {
+				m.set(p, { cls: 'st-skip', text: '已下载' });
+			}
+		}
+	}
+	return m;
+});
 
 /**
  * 分P检索结果：对分P标题做大小写不敏感的子串匹配，也匹配页码字符串；
@@ -145,6 +183,10 @@ onMounted(async () => {
 			t.percent = p.percent;
 			t.speedBps = p.speedBps;
 		}
+		if (p.page != null) {
+			downloadingPage.value.set(p.taskId, p.page);
+			pageProgress.value.set(p.page, p.percent);
+		}
 	});
 	const u2 = await onQueueChanged(() => refresh());
 	unsubs = [u1, u2];
@@ -186,10 +228,11 @@ onBeforeUnmount(() => {
 			</div>
 			<ul class="pages">
 				<li v-for="p in filteredPages" :key="p.page">
-					<label>
+					<label :class="pageStatus.get(p.page)?.cls">
 						<input type="checkbox" :checked="checked.has(p.page)" @change="toggle(p.page)" />
 						<span class="no">{{ p.page }}</span>
 						<span class="part">{{ p.part }}</span>
+						<span class="pstat">{{ pageStatus.get(p.page)?.text ?? '' }}</span>
 					</label>
 				</li>
 				<li v-if="pages.length > 0 && filteredPages.length === 0" class="empty">无匹配分P</li>
@@ -424,9 +467,44 @@ input[type='checkbox'] {
 }
 .part {
 	flex: 1;
+	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+}
+.pstat {
+	flex: 0 0 auto;
+	min-width: 6.5em;
+	text-align: right;
+	font-size: 11px;
+	color: var(--muted);
+	font-variant-numeric: tabular-nums;
+}
+/* 行内状态底色：一律浅色，文字保持完全可读 */
+.pages li label.st-downloading {
+	background: rgba(39, 189, 81, 0.08);
+}
+.pages li label.st-done {
+	background: rgba(39, 189, 81, 0.04);
+}
+.pages li label.st-failed {
+	background: rgba(211, 51, 51, 0.06);
+}
+.pages li label.st-queued {
+	background: rgba(122, 130, 140, 0.05);
+}
+.pages li label.st-skip {
+	background: rgba(122, 130, 140, 0.07);
+}
+.pages li label.st-downloading .pstat {
+	color: var(--primary-hover);
+}
+.pages li label.st-done .pstat,
+.pages li label.st-skip .pstat {
+	color: var(--primary);
+}
+.pages li label.st-failed .pstat {
+	color: var(--danger);
 }
 
 /* 下：任务队列 */

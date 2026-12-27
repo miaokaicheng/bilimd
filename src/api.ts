@@ -34,6 +34,7 @@ export interface ProgressPayload {
 	percent: number;
 	speedBps: number | null;
 	etaS: number | null;
+	page: number | null;
 }
 
 export function probeSource(url: string): Promise<ProbeResult> {
