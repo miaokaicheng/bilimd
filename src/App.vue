@@ -11,6 +11,8 @@ import {
 	listTasks,
 	onProgress,
 	onQueueChanged,
+	onResolution,
+	probeResolutions,
 	probeSource,
 	setSettings,
 	type PageInfo,
@@ -44,6 +46,10 @@ const tasks = ref<TaskView[]>([]);
 const pageProgress = ref<Map<number, number>>(new Map());
 /** 任务 id → 当前正在下载的分P页码（来自进度事件的 page 字段） */
 const downloadingPage = ref<Map<number, number>>(new Map());
+/** 页码 → 产物实际视频高度（px），来自分辨率事件与任务快照合并 */
+const heightMap = ref<Map<number, number>>(new Map());
+/** 已发起过按需分辨率探测的跳过任务 id，防止每次刷新重复探测 */
+const probedTaskIds = new Set<number>();
 let unsubs: (() => void)[] = [];
 
 /**
@@ -58,9 +64,16 @@ let unsubs: (() => void)[] = [];
  * @date 2026-12-27 12:36:35
  * @update mkc
  * @updateDate 2026-12-27 12:43:09
+ * @update mkc
+ * @updateDate 2026-12-27 14:11:22
  */
 const pageStatus = computed(() => {
 	const m = new Map<number, { cls: string; text: string }>();
+	/** 已完成类状态附带实际分辨率后缀，如「已完成 · 720P」；未探到高度则不加 */
+	const withRes = (text: string, p: number) => {
+		const h = heightMap.value.get(p);
+		return h != null ? `${text} · ${h}P` : text;
+	};
 	for (const t of tasks.value) {
 		let active = downloadingPage.value.get(t.id);
 		// 单P任务 yt-dlp 不发 "Downloading item" 事件，活跃页未知时回退为该唯一页
@@ -72,7 +85,7 @@ const pageStatus = computed(() => {
 		for (const p of t.pages) {
 			if (t.state === 'downloading') {
 				if (active != null && p < active) {
-					m.set(p, { cls: 'st-done', text: '已完成' });
+					m.set(p, { cls: 'st-done', text: withRes('已完成', p) });
 				} else if (p === active) {
 					const pct = singleFallback ? t.percent : pageProgress.value.get(p);
 					m.set(p, { cls: 'st-downloading', text: pct != null ? `下载中 ${pct.toFixed(0)}%` : '下载中' });
@@ -82,11 +95,11 @@ const pageStatus = computed(() => {
 			} else if (t.state === 'pending') {
 				m.set(p, { cls: 'st-queued', text: '等待' });
 			} else if (t.state === 'done') {
-				m.set(p, { cls: 'st-done', text: '已完成' });
+				m.set(p, { cls: 'st-done', text: withRes('已完成', p) });
 			} else if (t.state === 'failed') {
 				m.set(p, { cls: 'st-failed', text: '失败' });
 			} else {
-				m.set(p, { cls: 'st-skip', text: '已下载' });
+				m.set(p, { cls: 'st-skip', text: withRes('已下载', p) });
 			}
 		}
 	}
@@ -119,6 +132,28 @@ const allChecked = computed(() => pages.value.length > 0 && checked.value.size =
 
 async function refresh() {
 	tasks.value = await listTasks();
+	// 分辨率映射按任务快照重建：下载路径回填的 pageHeights 与按需探测写回的 pageHeights 都在快照里
+	const hm = new Map<number, number>();
+	for (const t of tasks.value) {
+		for (const [p, h] of t.pageHeights) {
+			hm.set(p, h);
+		}
+	}
+	heightMap.value = hm;
+	// 已跳过且无分辨率数据的视频任务：按需探测一次补显，探测失败的静默忽略
+	for (const t of tasks.value) {
+		if (t.state === 'skipped' && t.video && t.pageHeights.length === 0 && !probedTaskIds.has(t.id)) {
+			probedTaskIds.add(t.id);
+			probeResolutions(t.bvid, t.outDir, t.pages)
+				.then((pairs) => {
+					t.pageHeights = pairs;
+					for (const [p, h] of pairs) {
+						heightMap.value.set(p, h);
+					}
+				})
+				.catch(() => {});
+		}
+	}
 	// 任务离开下载中（完成/失败/取消或已删除）时清掉活跃页与页级进度记录，避免状态推导用到过期页码
 	const stillDownloading = new Set<number>();
 	for (const t of tasks.value) {
@@ -292,7 +327,16 @@ onMounted(async () => {
 		}
 	});
 	const u2 = await onQueueChanged(() => refresh());
-	unsubs = [u1, u2];
+	const u3 = await onResolution((p) => {
+		for (const [page, h] of p.pageHeights) {
+			heightMap.value.set(page, h);
+		}
+		const t = tasks.value.find((x) => x.id === p.taskId);
+		if (t) {
+			t.pageHeights = p.pageHeights;
+		}
+	});
+	unsubs = [u1, u2, u3];
 	await refresh();
 	try {
 		const s = await getSettings();
@@ -699,6 +743,7 @@ input[type='checkbox'] {
 	font-size: 11px;
 	color: var(--muted);
 	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
 }
 /* 行内状态底色：一律浅色，文字保持完全可读 */
 .pages li label.st-downloading {
