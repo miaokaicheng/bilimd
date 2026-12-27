@@ -98,6 +98,40 @@ async fn run_emits_progress_then_finished_ok() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// 非 UTF-8（GBK）输出行必须被 lossy 容忍：首行是裸 cp936 字节，第二行才是有效进度，
+/// 任务仍应收到进度并以 Ok 收尾，而不是读流出错终止。
+///
+/// @author mkc
+/// @date 2026-12-27 11:44:32
+#[tokio::test]
+async fn run_survives_non_utf8_lines() {
+    let dir = std::env::temp_dir().join("bilimd-runner-gbk");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = fake_cfg(&fixture_dir().join("fake_ytdlp_gbk.ps1").display().to_string());
+    let job = job_for(&dir);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    run(3, &job, &cfg, Arc::new(AtomicBool::new(false)), tx).await;
+    let mut progress_count = 0;
+    let mut finished = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            RunnerEvent::Progress { .. } => progress_count += 1,
+            RunnerEvent::Finished { result, .. } => {
+                finished = Some(result);
+                break;
+            }
+        }
+    }
+    assert!(progress_count >= 1, "非 UTF-8 行后进度事件丢失");
+    let err = match finished {
+        Some(Ok(())) => None,
+        Some(Err(e)) => Some(e),
+        None => Some("未收到 Finished 事件".into()),
+    };
+    assert!(err.is_none(), "期望 Ok 收尾，实际：{}", err.unwrap());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// 300ms 后置取消位，runner 应在下一个 500ms 轮询点杀进程并报「已取消」。
 ///
 /// @author mkc

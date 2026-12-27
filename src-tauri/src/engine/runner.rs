@@ -47,6 +47,8 @@ pub enum RunnerEvent {
 /// 启动唯一 yt-dlp 子进程并把进度事件推给队列；调用方保证全局只有一个 run 在飞。
 /// 启动前主动清理本专辑目录的 `*.part` 残留，避免同 id 重下互相干扰。
 /// 取消时先 `taskkill /T /F` 杀整棵进程树：`start_kill` 只杀直接子进程，yt-dlp 派生的 ffmpeg 会存活继续写文件。
+/// 输出按字节读到换行再 lossy 解码：yt-dlp 中文歌名在 GBK 控制台编码下会吐非 UTF-8 字节，
+/// 严格 `lines()` 遇首个畸形行即报错中断整个任务；注入 `PYTHONIOENCODING` 从源头强制 UTF-8，双保险。
 ///
 /// @param task_id 队列任务号，原样回写在事件里
 /// @param job 下载输入
@@ -58,6 +60,8 @@ pub enum RunnerEvent {
 /// @date 2026-12-27 11:11:40
 /// @update mkc
 /// @updateDate 2026-12-27 11:16:11
+/// @update mkc
+/// @updateDate 2026-12-27 11:44:32
 pub async fn run(
     task_id: i64,
     job: &DownloadJob,
@@ -69,6 +73,8 @@ pub async fn run(
     let mut cmd = tokio::process::Command::new(&cfg.program);
     cmd.args(&cfg.prefix_args)
         .args(build_yt_dlp_args(job))
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(windows)]
@@ -86,18 +92,23 @@ pub async fn run(
     };
 
     let stdout = child.stdout.take().expect("piped stdout");
-    let mut lines = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
+    // 字节级读行 + lossy 解码：残留非 UTF-8 字节只污染当行，不再让整任务以读流出错收尾
+    let mut buf: Vec<u8> = Vec::new();
     // 取消轮询用 interval 而非每轮重建 sleep：进度行密集时 sleep 分支永远轮不到，取消延迟无上界
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
     let finish = loop {
         tokio::select! {
-            maybe = lines.next_line() => match maybe {
-                Ok(Some(line)) => {
-                    if let Some(p) = parse_download_line(&line) {
+            maybe = reader.read_until(b'\n', &mut buf) => match maybe {
+                Ok(n) if n == 0 => break child.wait().await.ok(),
+                Ok(_) => {
+                    let decoded = String::from_utf8_lossy(&buf).into_owned();
+                    buf.clear();
+                    let line = decoded.strip_suffix('\r').unwrap_or(&decoded);
+                    if let Some(p) = parse_download_line(line) {
                         let _ = tx.send(RunnerEvent::Progress { task_id, progress: p });
                     }
                 }
-                Ok(None) => break child.wait().await.ok(),
                 Err(_) => break None,
             },
             _ = tick.tick() => {
