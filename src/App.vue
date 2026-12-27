@@ -21,6 +21,7 @@ const probing = ref(false);
 const probeError = ref('');
 const pages = ref<PageInfo[]>([]);
 const checked = ref<Set<number>>(new Set());
+const probedBvid = ref('');
 const tasks = ref<TaskView[]>([]);
 let unsubs: (() => void)[] = [];
 
@@ -32,10 +33,12 @@ async function probe() {
 	probing.value = true;
 	probeError.value = '';
 	pages.value = [];
+	probedBvid.value = '';
 	checked.value = new Set();
 	try {
 		const res: ProbeResult = await probeSource(url.value.trim());
 		albumTitle.value = res.title;
+		probedBvid.value = res.id;
 		pages.value = await listPages(res.id);
 		checked.value = new Set(pages.value.map((p) => p.page));
 	} catch (e) {
@@ -46,17 +49,20 @@ async function probe() {
 }
 
 async function start() {
-	if (!albumTitle.value || checked.value.size === 0) {
+	if (!albumTitle.value || !probedBvid.value || checked.value.size === 0) {
 		return;
 	}
-	const bvid = url.value.match(/BV[0-9A-Za-z]{10}/)?.[0] ?? '';
 	const dir = `${outRoot.value.replace(/\\+$/, '')}\\${sanitize(albumTitle.value)}`;
-	await enqueue(bvid, albumTitle.value, dir, [...checked.value], pages.value.length > 1);
-	await refresh();
+	try {
+		await enqueue(probedBvid.value, albumTitle.value, dir, [...checked.value], pages.value.length > 1);
+		await refresh();
+	} catch (e) {
+		probeError.value = String(e);
+	}
 }
 
 function sanitize(name: string): string {
-	return name.replace(/[<>:"/\\|?*]/g, '_');
+	return name.replace(/[<>:"/\\|?*]/g, '_').replace(/[. ]+$/, '');
 }
 
 function toggle(page: number) {
@@ -110,7 +116,7 @@ onBeforeUnmount(() => {
 					</label>
 				</li>
 			</ul>
-			<button :disabled="checked.size === 0" @click="start">下载 {{ checked.size }} 首</button>
+			<button :disabled="checked.size === 0 || !probedBvid" @click="start">下载 {{ checked.size }} 首</button>
 		</section>
 
 		<section class="panel">
