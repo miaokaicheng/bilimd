@@ -33,6 +33,11 @@ pub struct ViewData {
     pub pages: Vec<PageInfo>,
 }
 
+/// B 站统一响应外层：镜像 code/message/data 三字段结构。
+/// data 用 Option 承接——错误响应（如 -412）里 data 常为 null 或缺失。
+///
+/// @author mkc
+/// @date 2026-12-27 10:58:50
 #[derive(Deserialize)]
 struct Envelope<T> {
     code: i64,
@@ -104,6 +109,15 @@ impl BiliClient {
         unwrap_envelope(body)
     }
 
+    /// 发起 GET 并返回原始 JSON 响应体，不做外层校验（交给 unwrap_envelope）。
+    /// 200ms 串行闸门：锁 gate 后距上次请求不足间隔先补齐等待，再放行真正请求。
+    ///
+    /// @param url 接口地址
+    /// @param qs 查询参数键值对
+    /// @return 完整响应 JSON（含 code/message/data 外层）
+    /// @throws BiliError::Network 请求失败；BiliError::HttpStatus 非 200
+    /// @author mkc
+    /// @date 2026-12-27 10:58:50
     async fn get(&self, url: &str, qs: &[(&str, &str)]) -> Result<serde_json::Value, BiliError> {
         {
             // 串行闸门：距上次请求不足间隔就先补齐等待
