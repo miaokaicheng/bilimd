@@ -49,14 +49,34 @@ pnpm tauri build --bundles nsis   # 产物在 src-tauri/target/release/ 与 bund
 
 ### cookies 获取（可选，解锁高清）
 
-Edge/Chrome 按 F12 → 应用 → Cookie → 复制 `SESSDATA` 值，新建 `cookies.txt`（列间为 Tab）：
+**方式一：浏览器扩展（推荐）**
+
+安装 [Get cookies.txt LOCALLY](https://github.com/kairi003/Get-cookies.txt-LOCALLY)（100% 本地处理、数据零外传、开源可审查）：
+
+- Chrome：在 [Chrome Web Store](https://chromewebstore.google.com/) 搜索 `Get cookies.txt LOCALLY` 安装
+- Edge：先在 `edge://settings/extensions` 打开「允许来自其他应用商店的扩展」，再从 Chrome Web Store 安装
+- Firefox：在 Add-ons 商店搜索同名安装
+
+登录后停在 bilibili 页面 → 点扩展图标 → Export（Netscape 格式）保存为 `cookies.txt`。
+
+**方式二：离线安装（release 包已内置）**
+
+包内附带 `Get cookies.txt LOCALLY (Multi-Site) 0.8.14.crx`。Chrome/Edge 出于安全策略禁止直接拖入 crx，需解包加载：
+
+1. 把 `.crx` 改后缀为 `.zip` 并解压到任意固定目录（删除后扩展会失效）
+2. 打开 `edge://extensions`（或 `chrome://extensions`）→ 开启右上角「开发者模式」
+3. 点「加载解压缩的扩展」→ 选中解压出的文件夹
+
+**方式三：F12 手拼（不装任何东西）**
+
+F12 → 应用 → Cookie → 复制 `SESSDATA` 值，新建 `cookies.txt`（列间为 Tab）：
 
 ```text
 # Netscape HTTP Cookie File
 .bilibili.com	TRUE	/	FALSE	0	SESSDATA	<你的值>
 ```
 
-界面「选择…」指向该文件即可，登录状态实时显示。`cookies.txt` 等同登录凭证，**切勿外发**。
+三种方式产物相同：界面「选择…」指向该文件即可，登录状态实时显示。`cookies.txt` 等同登录凭证，**切勿外发**。
 
 ## 工作原理与取舍
 
