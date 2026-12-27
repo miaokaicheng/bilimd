@@ -26,3 +26,15 @@
 ## 结论
 
 M1 验收通过。遗留项（均判归 M2）：取消首击微秒窗口、串行闸门仅错开请求起点、多 ETA 词防御匹配、单空格 `of` 行不解析、`--ignore-errors` 部分失败整报 done（M2 track 级状态解决）。
+
+---
+
+# 视频模式 + cookies 追加轮（2026-12-27 下午）
+
+- 后端（6e01ab4 + bfe8579）：视频格式 `bv*+ba/b` 合并 mp4、settings.json、nav 登录检测、
+  cookies 解析支持 `#HttpOnly_` 前缀、视频模式强制不转码；62 测试全绿
+- UI（939e8da + 9e8dc5e）：音频|视频分段切换、cookies 选择/登录徽标、
+  视频模式不携带转码标记
+- archive 按格式分档：音频 `archive.txt`、视频 `archive_video.txt`，同分P互不影响
+- 重打包：release 文件夹四件套已更新（exe 13:42 构建）
+- 待用户复测：音频回归一单；匿名视频一单（≤480P）；cookies 后视频 1080P + 登录徽标
