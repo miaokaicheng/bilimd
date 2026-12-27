@@ -3,13 +3,16 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
 	cancelTask,
+	checkLogin,
 	enqueue,
 	formatSpeed,
+	getSettings,
 	listPages,
 	listTasks,
 	onProgress,
 	onQueueChanged,
 	probeSource,
+	setSettings,
 	type PageInfo,
 	type ProbeResult,
 	type TaskView,
@@ -19,6 +22,13 @@ const url = ref('');
 const albumTitle = ref('');
 const outRoot = ref('D:\\Music');
 const convertMp3 = ref(false);
+/** false=音频（m4a），true=视频（DASH 合并 mp4） */
+const video = ref(false);
+/** 已配置的 cookies.txt 绝对路径；null 表示未选择（匿名） */
+const cookiePath = ref<string | null>(null);
+/** 登录态检测流程：idle=未检测（无 cookies 文件），checking=请求中 */
+const loginState = ref<'idle' | 'checking' | 'logged' | 'anon' | 'error'>('idle');
+const loginUname = ref<string | null>(null);
 const pageKeyword = ref('');
 const probing = ref(false);
 const probeError = ref('');
@@ -156,7 +166,7 @@ async function start() {
 	}
 	const dir = `${outRoot.value.replace(/\\+$/, '')}\\${sanitize(albumTitle.value)}`;
 	try {
-		await enqueue(probedBvid.value, albumTitle.value, dir, [...checked.value], pages.value.length > 1, convertMp3.value);
+		await enqueue(probedBvid.value, albumTitle.value, dir, [...checked.value], pages.value.length > 1, convertMp3.value, video.value);
 		await refresh();
 	} catch (e) {
 		probeError.value = String(e);
@@ -175,6 +185,46 @@ async function pickDir() {
 		const dir = await open({ directory: true });
 		if (dir) {
 			outRoot.value = dir;
+		}
+	} catch (e) {
+		probeError.value = String(e);
+	}
+}
+
+/**
+ * 用设置里的 cookies 文件调后端检测 B 站登录态，结果写入徽标状态。
+ * 检测失败（文件丢失 / 接口错误）置为 error，徽标显示「读取失败」。
+ *
+ * @return 无返回值；结果经 loginState / loginUname 呈现
+ * @author mkc
+ * @date 2026-12-27 16:05:00
+ */
+async function refreshLogin() {
+	loginState.value = 'checking';
+	try {
+		const res = await checkLogin();
+		loginUname.value = res.uname;
+		loginState.value = res.isLogin ? 'logged' : 'anon';
+	} catch {
+		loginUname.value = null;
+		loginState.value = 'error';
+	}
+}
+
+/**
+ * 打开文件选择器挑 cookies.txt，选中后持久化到设置并立即检测登录态；取消选择保持原状。
+ *
+ * @return 无返回值；选择器报错时写入 probeError 展示
+ * @author mkc
+ * @date 2026-12-27 16:05:00
+ */
+async function pickCookies() {
+	try {
+		const path = await open({ multiple: false, filters: [{ name: 'cookies.txt', extensions: ['txt'] }] });
+		if (typeof path === 'string' && path) {
+			await setSettings(path);
+			cookiePath.value = path;
+			await refreshLogin();
 		}
 	} catch (e) {
 		probeError.value = String(e);
@@ -224,6 +274,15 @@ onMounted(async () => {
 	const u2 = await onQueueChanged(() => refresh());
 	unsubs = [u1, u2];
 	await refresh();
+	try {
+		const s = await getSettings();
+		cookiePath.value = s.cookiePath;
+		if (s.cookiePath) {
+			await refreshLogin();
+		}
+	} catch {
+		// 设置读取失败不阻塞主流程，cookies 区保持未选择展示
+	}
 });
 
 onBeforeUnmount(() => {
@@ -242,10 +301,24 @@ onBeforeUnmount(() => {
 			<div class="import-row">
 				<input v-model="outRoot" class="out-dir" placeholder="输出根目录" />
 				<button class="btn-ghost" @click="pickDir">浏览…</button>
-				<label class="mp3">
-					<input v-model="convertMp3" type="checkbox" />
+				<label class="mp3" :title="video ? '视频模式产物为 mp4，无需转码' : undefined">
+					<input v-model="convertMp3" type="checkbox" :disabled="video" />
 					<span>转 mp3</span>
 				</label>
+				<div class="seg" role="group" aria-label="下载模式">
+					<button class="seg-btn" :class="{ active: !video }" @click="video = false">音频</button>
+					<button class="seg-btn" :class="{ active: video }" @click="video = true">视频</button>
+				</div>
+			</div>
+			<div class="import-row">
+				<span class="ck-label">cookies</span>
+				<span class="ck-path" :title="cookiePath ?? ''">{{ cookiePath ?? '未选择（匿名下载）' }}</span>
+				<button class="btn-ghost" @click="pickCookies">选择…</button>
+				<button class="btn-ghost" :disabled="!cookiePath || loginState === 'checking'" @click="refreshLogin">检查登录</button>
+				<span v-if="loginState === 'checking'" class="login-badge">检测中…</span>
+				<span v-else-if="loginState === 'logged'" class="login-badge ok">已登录 {{ loginUname }}</span>
+				<span v-else-if="loginState === 'anon'" class="login-badge">未登录</span>
+				<span v-else-if="loginState === 'error'" class="login-badge fail">读取失败</span>
 			</div>
 			<p v-if="probeError" class="err">{{ probeError }}</p>
 		</section>
@@ -442,6 +515,71 @@ input[type='checkbox'] {
 	color: var(--muted);
 	cursor: pointer;
 	white-space: nowrap;
+}
+.mp3:has(input:disabled) {
+	cursor: not-allowed;
+	opacity: 0.5;
+}
+/* 模式分段控件：选中实心 primary，未选 ghost */
+.seg {
+	display: inline-flex;
+	flex: 0 0 auto;
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	overflow: hidden;
+}
+.seg-btn {
+	border: none;
+	border-radius: 0;
+	background: transparent;
+	color: var(--muted);
+	padding: 5px 12px;
+}
+.seg-btn + .seg-btn {
+	border-left: 1px solid var(--border);
+}
+.seg-btn:hover:not(.active) {
+	color: var(--primary-hover);
+	background: rgb(39 189 81 / 6%);
+}
+.seg-btn.active {
+	background: var(--primary);
+	color: #fff;
+}
+.ck-label {
+	flex: 0 0 auto;
+	color: var(--muted);
+	white-space: nowrap;
+}
+.ck-path {
+	flex: 1;
+	min-width: 120px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--muted);
+}
+/* 登录态徽标：默认灰（未登录/检测中），ok 绿，fail 红 */
+.login-badge {
+	flex: 0 0 auto;
+	font-size: 11px;
+	line-height: 16px;
+	padding: 1px 8px;
+	border-radius: 10px;
+	border: 1px solid var(--border);
+	background: var(--bg);
+	color: var(--muted);
+	white-space: nowrap;
+}
+.login-badge.ok {
+	color: var(--primary);
+	border-color: var(--primary);
+	background: rgb(39 189 81 / 8%);
+}
+.login-badge.fail {
+	color: var(--danger);
+	border-color: var(--danger);
+	background: rgb(214 69 65 / 8%);
 }
 
 /* 中：分P主区 */

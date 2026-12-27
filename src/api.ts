@@ -15,6 +15,15 @@ export interface ProbeResult {
 	items: { bvid: string; title: string; itemKind: string; pageCount: number }[];
 }
 
+export interface Settings {
+	cookiePath: string | null;
+}
+
+export interface LoginStatus {
+	isLogin: boolean;
+	uname: string | null;
+}
+
 export interface TaskView {
 	id: number;
 	bvid: string;
@@ -23,6 +32,8 @@ export interface TaskView {
 	outDir: string;
 	multiPart: boolean;
 	convertMp3: boolean;
+	video: boolean;
+	cookies: string | null;
 	state: 'pending' | 'downloading' | 'done' | 'failed' | 'skipped';
 	percent: number;
 	speedBps: number | null;
@@ -52,8 +63,21 @@ export function enqueue(
 	pages: number[],
 	multiPart: boolean,
 	convertMp3: boolean = false,
+	video: boolean = false,
 ): Promise<{ taskIds: number[] }> {
-	return invoke('enqueue', { bvid, albumTitle, outDir, pages, multiPart, convertMp3 });
+	return invoke('enqueue', { bvid, albumTitle, outDir, pages, multiPart, convertMp3, video });
+}
+
+export function getSettings(): Promise<Settings> {
+	return invoke<Settings>('get_settings');
+}
+
+export function setSettings(cookiePath: string): Promise<void> {
+	return invoke('set_settings', { cookiePath });
+}
+
+export function checkLogin(): Promise<LoginStatus> {
+	return invoke<LoginStatus>('check_login');
 }
 
 export function cancelTask(taskId: number): Promise<void> {
