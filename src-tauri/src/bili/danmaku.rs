@@ -42,6 +42,8 @@ pub struct DanmakuElem {
     pub id: i64,
     /// 出现时间：视频内毫秒数（XML p 属性按秒输出，保留小数）
     pub time_ms: u32,
+    /// 发送时间：Unix 秒（XML p 属性第 5 项）
+    pub ctime: i64,
     /// 弹幕模式：1-3 滚动、4 底部、5 顶部、6 逆向、7 高级
     pub mode: u32,
     /// 字号
@@ -100,8 +102,8 @@ pub fn build_xml(cid: u64, elems: &[DanmakuElem]) -> String {
     for e in elems {
         xml.push('\n');
         xml.push_str(&format!(
-            "<i p=\"{},{},{},{},0,{},{},{}\" segmode=\"0\">{}</i>",
-            fmt_secs(e.time_ms), e.mode, e.fontsize, e.color, e.pool, e.midhash, e.id, xml_escape(&e.content)
+            "<i p=\"{},{},{},{},{},{},{},{}\" segmode=\"0\">{}</i>",
+            fmt_secs(e.time_ms), e.mode, e.fontsize, e.color, e.ctime, e.pool, e.midhash, e.id, xml_escape(&e.content)
         ));
     }
     xml
@@ -140,6 +142,7 @@ fn parse_elem(bytes: &[u8]) -> Result<DanmakuElem, String> {
             (3, WT_VARINT) => e.mode = read_varint(bytes, &mut pos)? as u32,
             (4, WT_VARINT) => e.fontsize = read_varint(bytes, &mut pos)? as u32,
             (5, WT_VARINT) => e.color = read_varint(bytes, &mut pos)? as u32,
+            (8, WT_VARINT) => e.ctime = read_varint(bytes, &mut pos)? as i64,
             (6, WT_BYTES) => e.midhash = read_string(bytes, &mut pos)?,
             (7, WT_BYTES) => e.content = read_string(bytes, &mut pos)?,
             (11, WT_VARINT) => e.pool = read_varint(bytes, &mut pos)? as u32,
@@ -292,6 +295,21 @@ pub fn danmaku_plan(pages: &[u32], cid_map: &HashMap<u32, u64>) -> Result<Vec<(u
     Ok(plan)
 }
 
+#[cfg(test)]
+/// 构造单条弹幕的完整分段字节（跨模块测试注入假段数据用）。
+///
+/// @author mkc
+/// @date 2026-12-27 19:05:00
+pub(crate) fn encode_test_segment(id: i64, time_ms: u32, content: &str) -> Vec<u8> {
+    let mut e = Vec::new();
+    put_varint(&mut e, 1, id as u64);
+    put_varint(&mut e, 2, time_ms as u64);
+    put_bytes(&mut e, 7, content.as_bytes());
+    let mut seg = Vec::new();
+    put_bytes(&mut seg, 1, &e);
+    seg
+}
+
 /// 按 wire format 写 varint tag + 数值，测试手工构造 protobuf 字节用。
 ///
 /// @author mkc
@@ -373,6 +391,7 @@ mod tests {
         put_varint(&mut e1, 5, 16777215);
         put_bytes(&mut e1, 6, b"hashabc");
         put_bytes(&mut e1, 7, "第一条弹幕".as_bytes());
+        put_varint(&mut e1, 8, 1701234567); // ctime：发送时间戳（秒）
         put_varint(&mut e1, 9, 6); // weight：未建模，跳过
         put_bytes(&mut e1, 10, b"prompt"); // action：未建模，跳过
         put_varint(&mut e1, 11, 0);
@@ -401,6 +420,7 @@ mod tests {
             DanmakuElem {
                 id: 72057594037927935,
                 time_ms: 300500,
+                ctime: 1701234567,
                 mode: 1,
                 fontsize: 25,
                 color: 16777215,
@@ -411,6 +431,7 @@ mod tests {
             DanmakuElem {
                 id: 42,
                 time_ms: 12500,
+                ctime: 0,
                 mode: 5,
                 fontsize: 36,
                 color: 255,
@@ -430,6 +451,7 @@ mod tests {
             DanmakuElem {
                 id: 42,
                 time_ms: 12500,
+                ctime: 1701234567,
                 mode: 5,
                 fontsize: 36,
                 color: 255,
@@ -443,7 +465,7 @@ mod tests {
         assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
         assert!(xml.contains("<chatserver>chat.bilibili.com</chatserver><chatid>987654</chatid>"));
         assert!(xml.contains("<mission>0</mission><maxlimit>0</maxlimit><state>0</state><real_name>0</real_name><source>k-v</source>"));
-        assert!(xml.contains("<i p=\"12.5,5,36,255,0,2,h2,42\" segmode=\"0\">a&lt;b&gt;&amp;&quot;&apos;c</i>"));
+        assert!(xml.contains("<i p=\"12.5,5,36,255,1701234567,2,h2,42\" segmode=\"0\">a&lt;b&gt;&amp;&quot;&apos;c</i>"));
         assert!(xml.ends_with("<i p=\"0,0,0,0,0,0,,0\" segmode=\"0\"></i>"));
         // 转义后正文不得残留未转义的尖括号（除标签本身外）
         assert!(!xml.contains("a<b>"));

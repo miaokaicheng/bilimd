@@ -4,6 +4,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use super::danmaku::DanmakuElem;
 use super::types::PageInfo;
 use super::BiliError;
 
@@ -12,6 +13,8 @@ const REFERER: &str = "https://www.bilibili.com/";
 const MIN_INTERVAL: Duration = Duration::from_millis(200);
 /// 单页弹幕分段数上限：每段 6 分钟，60 段覆盖 6 小时超长视频，超出即停并保留已取数据。
 const MAX_DM_SEGMENTS: u32 = 60;
+/// 弹幕分段接口单段覆盖的视频时长（秒）。
+const SEG_SPAN_SECS: f64 = 360.0;
 
 /// B 站开放接口客户端：全部请求串行并强制 ≥200ms 间隔，规避 412 风控。
 ///
@@ -203,42 +206,40 @@ impl BiliClient {
         })
     }
 
-    /// 抓取单页弹幕并重组为经典 XML（分段 protobuf 接口，每段覆盖 6 分钟）：
-    /// 自 segment_index=1 逐段请求，该段无弹幕时接口返回 304（或 200 空体），两种都视为
-    /// 取完停止；解码与组装口径见 danmaku::decode_segment 与 danmaku::build_xml。
-    /// 无弹幕时返回仅含头的 XML。
+    /// 抓取单页全部弹幕（分段 protobuf 接口，每段覆盖 6 分钟）：自 segment_index=1
+    /// 逐段请求扫描全部在程分段。中段空段（冷门视频弹幕分布不均）只跳过不终止；
+    /// 真实错误（非 304 的异常状态码 / protobuf 解码失败）直接报错。
+    /// XML 组装由调用方用 danmaku::build_xml 完成。
     ///
     /// @param cid 分 P 的 cid（接口 oid 参数）
-    /// @return 组装完成的弹幕 XML 文本
+    /// @param duration_secs 分P时长（秒）：决定扫描段数；≤0 走兜底口径——
+    ///        扫到连续两段空即停，上限 60 段
+    /// @return 全部在程分段的弹幕列表（分段顺序）；无弹幕时为空列表
     /// @throws BiliError::Network 请求失败；BiliError::HttpStatus 非 200 且非 304；BiliError::Parse 分段体不是合法 protobuf
     /// @author mkc
-    /// @date 2026-12-27 17:46:33
-    /// @update mkc
-    /// @updateDate 2026-12-27 17:31:00
-    pub async fn danmaku_xml(&self, cid: u64) -> Result<String, BiliError> {
+    /// @date 2026-12-27 18:58:00
+    pub async fn danmaku_elems(&self, cid: u64, duration_secs: f64) -> Result<Vec<DanmakuElem>, BiliError> {
         let oid = cid.to_string();
-        let mut elems = Vec::new();
-        for index in 1..=MAX_DM_SEGMENTS {
+        scan_segments(duration_secs, move |index| {
             let seg = index.to_string();
-            let bytes = match self
-                .get_bytes(
-                    "https://api.bilibili.com/x/v2/dm/web/seg.so",
-                    &[("type", "1"), ("oid", oid.as_str()), ("segment_index", seg.as_str())],
-                    None,
-                )
-                .await
-            {
-                Ok(b) => b,
-                // 304 空体表示该段起没有弹幕，正常收尾
-                Err(BiliError::HttpStatus(304)) => break,
-                Err(e) => return Err(e),
-            };
-            if bytes.is_empty() {
-                break;
+            let oid = oid.clone();
+            async move {
+                match self
+                    .get_bytes(
+                        "https://api.bilibili.com/x/v2/dm/web/seg.so",
+                        &[("type", "1"), ("oid", oid.as_str()), ("segment_index", seg.as_str())],
+                        None,
+                    )
+                    .await
+                {
+                    // 304 空体表示该段无弹幕，与 200 空体统一为空段，由扫描循环决定跳过还是收尾
+                    Ok(b) => Ok(b),
+                    Err(BiliError::HttpStatus(304)) => Ok(Vec::new()),
+                    Err(e) => Err(e),
+                }
             }
-            elems.extend(super::danmaku::decode_segment(&bytes).map_err(BiliError::Parse)?);
-        }
-        Ok(super::danmaku::build_xml(cid, &elems))
+        })
+        .await
     }
 
     /// 发起 GET 并返回原始 JSON 响应体，不做外层校验（交给 unwrap_envelope）。
@@ -303,9 +304,139 @@ impl BiliClient {
     }
 }
 
+/// 弹幕扫描段数：按分P时长 ceil(duration/360)，至少 1、至多 60；
+/// 时长 ≤0 或非有限值（旧库行缺时长）返回上限 60，由扫描循环走「连续两段空即停」兜底。
+///
+/// @param duration_secs 分P时长（秒）
+/// @return 应扫描的分段数上限
+/// @author mkc
+/// @date 2026-12-27 18:58:00
+pub(crate) fn segment_count(duration_secs: f64) -> u32 {
+    if !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return MAX_DM_SEGMENTS;
+    }
+    let n = (duration_secs / SEG_SPAN_SECS).ceil();
+    if n < 1.0 {
+        return 1;
+    }
+    if n > MAX_DM_SEGMENTS as f64 {
+        return MAX_DM_SEGMENTS;
+    }
+    n as u32
+}
+
+/// 分段扫描循环（独立成纯协程便于注入假段数据测试）。fetch 返回该段响应体字节，
+/// 304/空段一律归一为空 vec。已知时长按 segment_count 扫满在程分段，中段空段只跳过
+/// 不终止（弹幕时间分布不均，早停会丢后段）；时长未知的兜底口径为连续两段空即停、
+/// 上限 60 段。解码失败与真实请求错误立即返回 Err。
+///
+/// @param duration_secs 分P时长（秒），≤0 走兜底口径
+/// @param fetch 分段取数回调：入参段号（1 起），出参该段响应体（空 vec 表示无弹幕）
+/// @return 全部在程分段的弹幕列表（分段顺序）
+/// @throws BiliError fetch 回调透传的真实错误；BiliError::Parse 分段体不是合法 protobuf
+/// @author mkc
+/// @date 2026-12-27 18:58:00
+async fn scan_segments<F, Fut>(duration_secs: f64, mut fetch: F) -> Result<Vec<DanmakuElem>, BiliError>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, BiliError>>,
+{
+    let fallback = !duration_secs.is_finite() || duration_secs <= 0.0;
+    let total = segment_count(duration_secs);
+    let mut elems = Vec::new();
+    let mut empty_streak = 0u32;
+    for index in 1..=total {
+        let bytes = fetch(index).await?;
+        if bytes.is_empty() {
+            empty_streak += 1;
+            if fallback && empty_streak >= 2 {
+                break;
+            }
+            continue;
+        }
+        empty_streak = 0;
+        elems.extend(super::danmaku::decode_segment(&bytes).map_err(BiliError::Parse)?);
+    }
+    Ok(elems)
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::bili::client::unwrap_envelope;
+    use crate::bili::client::{scan_segments, segment_count, unwrap_envelope, MAX_DM_SEGMENTS};
+    use crate::bili::danmaku::encode_test_segment;
+    use crate::bili::BiliError;
+
+    #[tokio::test]
+    async fn scan_skips_middle_empty_segment_and_keeps_later_ones() {
+        // 冷门视频中段时间无弹幕（304/空体）不得终止扫描：段 2 空、段 3 有弹幕仍要收齐
+        let s1 = encode_test_segment(1, 1000, "段1");
+        let s3 = encode_test_segment(3, 601000, "段3");
+        let e = scan_segments(1080.0, move |i| {
+            let s1 = s1.clone();
+            let s3 = s3.clone();
+            async move {
+                match i {
+                    1 => Ok(s1),
+                    2 => Ok(Vec::new()),
+                    3 => Ok(s3),
+                    _ => Ok(Vec::new()),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(e.iter().map(|x| x.id).collect::<Vec<_>>(), vec![1, 3]);
+    }
+
+    #[tokio::test]
+    async fn scan_fallback_stops_after_two_consecutive_empties() {
+        // 时长未知（≤0）兜底：段 1 有、段 2 空、段 3 空 → 连续两段空即停，不再请求段 4+
+        let s1 = encode_test_segment(1, 1000, "段1");
+        let hits = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let counted = hits.clone();
+        let e = scan_segments(0.0, move |i| {
+            counted.set(counted.get() + 1);
+            let s1 = s1.clone();
+            async move {
+                match i {
+                    1 => Ok(s1),
+                    _ => Ok(Vec::new()),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(e.len(), 1);
+        assert_eq!(hits.get(), 3, "应在段 3（第二段连续空）后停止");
+    }
+
+    #[tokio::test]
+    async fn scan_returns_err_on_real_failure() {
+        // 非 304 的真实错误直接终止报错，已收数据不返回
+        let err = scan_segments(400.0, |i| async move {
+            if i == 1 {
+                Ok(encode_test_segment(1, 1000, "段1"))
+            } else {
+                Err(BiliError::HttpStatus(500))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, BiliError::HttpStatus(500)));
+    }
+
+    #[test]
+    fn segment_count_from_duration() {
+        assert_eq!(segment_count(0.0), MAX_DM_SEGMENTS); // 无时长 → 兜底上限
+        assert_eq!(segment_count(-3.0), MAX_DM_SEGMENTS);
+        assert_eq!(segment_count(f64::NAN), MAX_DM_SEGMENTS);
+        assert_eq!(segment_count(1.0), 1); // 不足一段也扫一段
+        assert_eq!(segment_count(360.0), 1);
+        assert_eq!(segment_count(361.0), 2);
+        assert_eq!(segment_count(210.5 * 3.0), 2); // 631.5s → 2 段
+        assert_eq!(segment_count(60.0 * 360.0), 60);
+        assert_eq!(segment_count(360000.0), MAX_DM_SEGMENTS); // 超上限截断
+    }
 
     #[test]
     fn unwraps_view_envelope() {

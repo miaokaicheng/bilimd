@@ -13,7 +13,7 @@ use tauri::Emitter;
 use tokio::sync::mpsc;
 
 use crate::bili::client::BiliClient;
-use crate::bili::danmaku::xml_file_name;
+use crate::bili::danmaku::{build_xml, xml_file_name};
 use crate::engine::archive::remove_archive_line;
 use crate::engine::args::{archive_file_name, DownloadJob};
 use crate::engine::post::{
@@ -483,7 +483,7 @@ impl Scheduler {
         }
         if result.is_ok() && video && row.opts.danmaku {
             result = match bili {
-                Some(c) => fetch_danmaku_page(c, &dir, page, &track.part, track.cid, &cancel).await,
+                Some(c) => fetch_danmaku_page(c, &dir, page, &track.part, track.cid, track.duration, &cancel).await,
                 None => Err("弹幕失败：弹幕客户端未就绪".to_string()),
             };
         }
@@ -683,23 +683,28 @@ async fn convert_page(
 }
 
 /// 单页弹幕 XML 落盘（文件名口径见 danmaku::xml_file_name）：cid 直接取 track 行，
-/// 不再逐任务重拉 pagelist。本轮新建 XML 在写盘中断或写完后取消时回收，写盘前已存在的保留。
+/// 不再逐任务重拉 pagelist；分段扫描段数按 track 时长推算（时长缺失走兜底口径）。
+/// 本轮新建 XML 在写盘中断或写完后取消时回收，写盘前已存在的保留。
 ///
 /// @param bili B 站客户端
 /// @param dir 专辑目录
 /// @param page 页码
 /// @param part 分P段名（建文件名用）
 /// @param cid 弹幕接口 oid；0 表示建档时未拿到（接口旧数据缺字段）
+/// @param duration 分P时长（秒），决定弹幕分段扫描段数；≤0 走兜底口径
 /// @param cancel 取消标志位
 /// @return 抓取写盘成功 Ok(())；失败或取消返回 Err（弹幕文案）
 /// @author mkc
 /// @date 2026-12-27 16:20:00
+/// @update mkc
+/// @updateDate 2026-12-27 18:58:00
 async fn fetch_danmaku_page(
     bili: &BiliClient,
     dir: &Path,
     page: u32,
     part: &str,
     cid: u64,
+    duration: f64,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     if cancel.load(Ordering::SeqCst) {
@@ -708,10 +713,11 @@ async fn fetch_danmaku_page(
     if cid == 0 {
         return Err(format!("弹幕失败（{page}）：分P缺少 cid，请刷新分P列表后重试"));
     }
-    let xml = bili
-        .danmaku_xml(cid)
+    let elems = bili
+        .danmaku_elems(cid, duration)
         .await
         .map_err(|e| format!("弹幕失败（{page}）：{e}"))?;
+    let xml = build_xml(cid, &elems);
     let file = dir.join(xml_file_name(page, part));
     // 写盘前已存在的 XML 是早前成功产物，失败/取消时不得回收
     let pre_existing = file.exists();
