@@ -139,12 +139,15 @@ pub fn archive_file_name(video: bool) -> &'static str {
 /// @updateDate 2026-12-27 15:18:33
 /// @update mkc
 /// @updateDate 2026-12-27 17:48:05
+/// @update mkc
+/// @updateDate 2026-12-27 14:25:24
 pub fn build_yt_dlp_args(job: &DownloadJob) -> Vec<String> {
     let archive = job.out_dir.join(archive_file_name(job.video));
     let output = if job.multi_part {
         format!(r"{}\%(playlist_index)03d-%(song)s.%(ext)s", job.out_dir.display())
     } else {
-        format!(r"{}\%(playlist_index)03d-%(title)s.%(ext)s", job.out_dir.display())
+        // 单P 无 playlist 上下文，%(playlist_index) 会渲染成字面 NA；单P 恒为第 1 页，固定 001- 前缀
+        format!(r"{}\001-%(title)s.%(ext)s", job.out_dir.display())
     };
     let mut args: Vec<String> = if job.video {
         let format = match job.height {
@@ -273,7 +276,9 @@ mod tests {
         let args = build_yt_dlp_args(&job);
         let joined = args.join(" ");
         assert!(!joined.contains("--parse-metadata"));
-        assert!(joined.contains(r"%(playlist_index)03d-%(title)s.%(ext)s"));
+        // 单P 输出为固定 001- 前缀，不再依赖 %(playlist_index)（否则会渲染成 NA-）
+        assert!(joined.contains(r"\001-%(title)s.%(ext)s"));
+        assert!(!joined.contains("%(playlist_index)"));
     }
 
     /// 组装一个最小 DownloadJob（测试用）。
@@ -309,8 +314,9 @@ mod tests {
         let joined = build_yt_dlp_args(&job(true, None)).join(" ");
         assert!(joined.contains("-f bv*+ba/b --merge-output-format mp4"));
         assert!(!joined.contains("30280"));
-        // 输出模板扩展名保持 %(ext)s，由容器参数解析成 mp4
-        assert!(joined.contains(r"%(playlist_index)03d-%(title)s.%(ext)s"));
+        // 输出模板扩展名保持 %(ext)s，由容器参数解析成 mp4；单P 固定 001- 前缀
+        assert!(joined.contains(r"\001-%(title)s.%(ext)s"));
+        assert!(!joined.contains("%(playlist_index)"));
     }
 
     #[test]
