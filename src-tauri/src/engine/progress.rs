@@ -18,15 +18,18 @@ pub struct DownloadProgress {
 }
 
 /// 进度行正则（编译一次，全局复用）。
+/// 速率组用惰性 `.+?`：首段速率是两词的 `Unknown B/s`，`\S+` 会卡在第一个词上匹配失败。
 ///
 /// @return 已编译的静态正则
 /// @author mkc
 /// @date 2026-12-27 11:04:06
+/// @update mkc
+/// @updateDate 2026-12-27 12:46:30
 fn line_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"^\[download\]\s+(?P<pct>[\d.]+)%\s+of\s+~?\s+\S+\s+at\s+(?P<speed>\S+)\s+ETA\s+(?P<eta>\S+)$",
+            r"^\[download\]\s+(?P<pct>[\d.]+)%\s+of\s+~?\s+\S+\s+at\s+(?P<speed>.+?)\s+ETA\s+(?P<eta>\S+)\s*$",
         )
         .unwrap()
     })
@@ -34,10 +37,12 @@ fn line_re() -> &'static Regex {
 
 /// 解析 yt-dlp 单行进度（`[download] xx.x% of ... at ... ETA ...`）。
 ///
-/// @param line stdout 按行切出的文本（已去尾部换行）
-/// @return 进度三元组；非进度行返回 None
+/// @param line stdout 按 CR/LF 切出的文本段（已去尾部换行）
+/// @return 进度三元组；非进度行返回 None；速率无法解析（如 `Unknown B/s`）时 speed_bps 为 None
 /// @author mkc
 /// @date 2026-12-27 11:04:06
+/// @update mkc
+/// @updateDate 2026-12-27 12:46:30
 pub fn parse_download_line(line: &str) -> Option<DownloadProgress> {
     let cap = line_re().captures(line.trim_end())?;
     Some(DownloadProgress {
@@ -49,7 +54,7 @@ pub fn parse_download_line(line: &str) -> Option<DownloadProgress> {
 
 /// 解析分P条目切换行（`[download] Downloading item N of M`）。
 ///
-/// @param line stdout 按行切出的文本（已去尾部换行）
+/// @param line stdout 按 CR/LF 切出的文本段（已去尾部换行）
 /// @return (当前条目序号, 总条目数)，均为 1 起；非条目行返回 None
 /// @author mkc
 /// @date 2026-12-27 12:36:35
@@ -124,6 +129,20 @@ mod tests {
     #[test]
     fn unknown_eta_is_none() {
         let p = parse_download_line("[download]   3.1% of ~  20.00MiB at  1024.00B/s ETA Unknown").unwrap();
+        assert_eq!(p.eta_s, None);
+    }
+
+    /**
+     * 真实 yt-dlp 首段速率为两词 "Unknown B/s"，锚定正则必须容忍多词速率 token。
+     *
+     * @author mkc
+     * @date 2026-12-27 12:46:30
+     */
+    #[test]
+    fn parses_unknown_speed_multword_token() {
+        let p = parse_download_line("[download]   0.0% of    3.45MiB at  Unknown B/s ETA Unknown").unwrap();
+        assert!((p.percent - 0.0).abs() < 1e-9);
+        assert_eq!(p.speed_bps, None);
         assert_eq!(p.eta_s, None);
     }
 

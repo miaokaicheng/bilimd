@@ -132,6 +132,38 @@ async fn run_survives_non_utf8_lines() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// 真实 yt-dlp 把百分比重写用 CR 分隔写进同一块输出：按 \n 读行会把整块当一行，
+/// 锚定解析全落空（0 个进度事件）；按 CR/LF 切段后应收到至少 3 个进度事件。
+///
+/// @author mkc
+/// @date 2026-12-27 12:46:30
+#[tokio::test]
+async fn run_parses_cr_separated_updates() {
+    let dir = std::env::temp_dir().join("bilimd-runner-cr");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = fake_cfg(&fixture_dir().join("fake_ytdlp_cr.ps1").display().to_string());
+    let job = job_for(&dir);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    run(4, &job, &cfg, Arc::new(AtomicBool::new(false)), tx).await;
+    let mut events = Vec::new();
+    let mut finished = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            RunnerEvent::Progress { progress, item, .. } => events.push((progress, item)),
+            RunnerEvent::Finished { result, .. } => {
+                finished = Some(result);
+                break;
+            }
+        }
+    }
+    assert!(events.len() >= 3, "CR 分隔段未全部解析为进度事件，实际 {} 个", events.len());
+    assert_eq!(events[0].1, Some((1, 1)), "进度事件应携带条目行解析结果");
+    assert!((events[0].0.percent - 0.0).abs() < 1e-9);
+    assert!(events[0].0.speed_bps.is_none(), "Unknown B/s 不应解析成速率");
+    assert!(matches!(finished, Some(Ok(()))));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// 300ms 后置取消位，runner 应在下一个 500ms 轮询点杀进程并报「已取消」。
 ///
 /// @author mkc

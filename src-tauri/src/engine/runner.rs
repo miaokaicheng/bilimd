@@ -1,14 +1,16 @@
-//! yt-dlp 子进程运行器：启动、逐行解析进度、取消杀进程与 `*.part` 残留清理。
+//! yt-dlp 子进程运行器：启动、按 CR/LF 切段解析进度、取消杀进程与 `*.part` 残留清理。
 //!
 //! @author mkc
 //! @date 2026-12-27 11:11:40
+//! @update mkc
+//! @updateDate 2026-12-27 12:46:30
 
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::args::{build_yt_dlp_args, DownloadJob};
@@ -50,7 +52,9 @@ pub enum RunnerEvent {
 /// 启动唯一 yt-dlp 子进程并把进度事件推给队列；调用方保证全局只有一个 run 在飞。
 /// 启动前主动清理本专辑目录的 `*.part` 残留，避免同 id 重下互相干扰。
 /// 取消时先 `taskkill /T /F` 杀整棵进程树：`start_kill` 只杀直接子进程，yt-dlp 派生的 ffmpeg 会存活继续写文件。
-/// 输出按字节读到换行再 lossy 解码：yt-dlp 中文歌名在 GBK 控制台编码下会吐非 UTF-8 字节，
+/// 输出按块读取并以 CR 或 LF 切段后 lossy 解码：yt-dlp 的百分比重写段用 `\r` 分隔、
+/// 整块只以 `\n` 收尾，只按 `\n` 读行会把一块更新当成一行导致解析全落空。
+/// yt-dlp 中文歌名在 GBK 控制台编码下会吐非 UTF-8 字节，
 /// 严格 `lines()` 遇首个畸形行即报错中断整个任务；注入 `PYTHONIOENCODING` 从源头强制 UTF-8，双保险。
 ///
 /// @param task_id 队列任务号，原样回写在事件里
@@ -67,6 +71,8 @@ pub enum RunnerEvent {
 /// @updateDate 2026-12-27 11:44:32
 /// @update mkc
 /// @updateDate 2026-12-27 12:36:35
+/// @update mkc
+/// @updateDate 2026-12-27 12:46:30
 pub async fn run(
     task_id: i64,
     job: &DownloadJob,
@@ -98,28 +104,29 @@ pub async fn run(
 
     let stdout = child.stdout.take().expect("piped stdout");
     let mut reader = BufReader::new(stdout);
-    // 字节级读行 + lossy 解码：残留非 UTF-8 字节只污染当行，不再让整任务以读流出错收尾
-    let mut buf: Vec<u8> = Vec::new();
-    // 条目行先于进度行出现，记住最近一条供后续进度行携带
+    // 分块读取 + CR/LF 切段 + lossy 解码：残留非 UTF-8 字节只污染当段，不再让整任务以读流出错收尾
+    let mut acc: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    // 条目行先于进度行出现，记住最近一条供后续进度段携带
     let mut current_item: Option<(u32, u32)> = None;
     // 取消轮询用 interval 而非每轮重建 sleep：进度行密集时 sleep 分支永远轮不到，取消延迟无上界
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
     let finish = loop {
         tokio::select! {
-            maybe = reader.read_until(b'\n', &mut buf) => match maybe {
-                Ok(n) if n == 0 => break child.wait().await.ok(),
-                Ok(_) => {
-                    let decoded = String::from_utf8_lossy(&buf).into_owned();
-                    buf.clear();
-                    let line = decoded.strip_suffix('\r').unwrap_or(&decoded);
-                    if let Some(item) = parse_playlist_item(line) {
-                        current_item = Some(item);
-                    }
-                    if let Some(p) = parse_download_line(line) {
-                        let _ = tx.send(RunnerEvent::Progress { task_id, progress: p, item: current_item });
-                    }
+            maybe = reader.read(&mut chunk) => match maybe {
+                Ok(n) if n == 0 => {
+                    // EOF：无分隔符的尾段按完整段处理，进度不能因缺换行丢掉
+                    drain_segments(&mut acc, true, task_id, &mut current_item, &tx);
+                    break child.wait().await.ok();
                 }
-                Err(_) => break None,
+                Ok(n) => {
+                    acc.extend_from_slice(&chunk[..n]);
+                    drain_segments(&mut acc, false, task_id, &mut current_item, &tx);
+                }
+                Err(_) => {
+                    drain_segments(&mut acc, true, task_id, &mut current_item, &tx);
+                    break None;
+                }
             },
             _ = tick.tick() => {
                 if cancel.load(Ordering::SeqCst) {
@@ -153,6 +160,45 @@ pub async fn run(
         }
         None => {
             let _ = tx.send(RunnerEvent::Finished { task_id, result: Err("读取子进程输出失败".into()) });
+        }
+    }
+}
+
+/// 从累计缓冲里切出所有以 CR 或 LF 结尾的完整段并逐段解析；连续分隔符产生的空段直接丢弃。
+/// 未闭合的尾段留在缓冲里等下一次读取；EOF 或读流出错时置 `flush` 把尾段也当完整段消费。
+///
+/// @param acc 跨读取累积的原始字节，消费掉的段会从中移除
+/// @param flush true 表示输入已结束，残留字节即便无分隔符也按完整段处理
+/// @param task_id 回写在进度事件里的队列任务号
+/// @param current_item 最近一次条目行解析结果，随条目段更新
+/// @param tx 事件出口
+///
+/// @author mkc
+/// @date 2026-12-27 12:46:30
+fn drain_segments(
+    acc: &mut Vec<u8>,
+    flush: bool,
+    task_id: i64,
+    current_item: &mut Option<(u32, u32)>,
+    tx: &UnboundedSender<RunnerEvent>,
+) {
+    loop {
+        let end = match acc.iter().position(|&b| b == b'\r' || b == b'\n') {
+            Some(pos) => pos + 1,
+            None if flush && !acc.is_empty() => acc.len(),
+            None => break,
+        };
+        let segment: Vec<u8> = acc.drain(..end).collect();
+        let decoded = String::from_utf8_lossy(&segment).into_owned();
+        let line = decoded.trim_matches(|c| c == '\r' || c == '\n');
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(item) = parse_playlist_item(line) {
+            *current_item = Some(item);
+        }
+        if let Some(p) = parse_download_line(line) {
+            let _ = tx.send(RunnerEvent::Progress { task_id, progress: p, item: *current_item });
         }
     }
 }
