@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
 	cancelTask,
 	enqueue,
@@ -17,6 +17,8 @@ import {
 const url = ref('');
 const albumTitle = ref('');
 const outRoot = ref('D:\\Music');
+const convertMp3 = ref(false);
+const pageKeyword = ref('');
 const probing = ref(false);
 const probeError = ref('');
 const pages = ref<PageInfo[]>([]);
@@ -24,6 +26,22 @@ const checked = ref<Set<number>>(new Set());
 const probedBvid = ref('');
 const tasks = ref<TaskView[]>([]);
 let unsubs: (() => void)[] = [];
+
+/**
+ * 分P检索结果：对分P标题做大小写不敏感的子串匹配，也匹配页码字符串；
+ * 关键词为空返回全量。仅影响展示，勾选状态仍记在完整 pages 上。
+ *
+ * @return 当前应渲染的分P列表；无命中时为空数组
+ * @author mkc
+ * @date 2026-12-27 15:10:24
+ */
+const filteredPages = computed(() => {
+	const kw = pageKeyword.value.trim().toLowerCase();
+	if (!kw) {
+		return pages.value;
+	}
+	return pages.value.filter((p) => p.part.toLowerCase().includes(kw) || String(p.page).includes(kw));
+});
 
 async function refresh() {
 	tasks.value = await listTasks();
@@ -35,6 +53,7 @@ async function probe() {
 	pages.value = [];
 	probedBvid.value = '';
 	checked.value = new Set();
+	pageKeyword.value = '';
 	try {
 		const res: ProbeResult = await probeSource(url.value.trim());
 		albumTitle.value = res.title;
@@ -54,7 +73,7 @@ async function start() {
 	}
 	const dir = `${outRoot.value.replace(/\\+$/, '')}\\${sanitize(albumTitle.value)}`;
 	try {
-		await enqueue(probedBvid.value, albumTitle.value, dir, [...checked.value], pages.value.length > 1);
+		await enqueue(probedBvid.value, albumTitle.value, dir, [...checked.value], pages.value.length > 1, convertMp3.value);
 		await refresh();
 	} catch (e) {
 		probeError.value = String(e);
@@ -108,128 +127,335 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-	<div class="layout">
-		<section class="panel">
-			<h2>导入</h2>
-			<input v-model="url" placeholder="粘贴 B 站视频链接" />
-			<div class="row">
-				<input v-model="outRoot" placeholder="输出根目录" />
-				<button :disabled="probing || !url" @click="probe">{{ probing ? '解析中…' : '解析' }}</button>
+	<div class="app">
+		<section class="panel import-bar">
+			<div class="import-row">
+				<h2 class="section-title">导入</h2>
+				<input v-model="url" class="grow" placeholder="粘贴 B 站视频链接" @keyup.enter="probe" />
+				<input v-model="outRoot" class="out-dir" placeholder="输出根目录" />
+				<label class="mp3">
+					<input v-model="convertMp3" type="checkbox" />
+					<span>转 mp3</span>
+				</label>
+				<button class="btn-primary" :disabled="probing || !url" @click="probe">{{ probing ? '解析中…' : '解析' }}</button>
 			</div>
 			<p v-if="probeError" class="err">{{ probeError }}</p>
 		</section>
 
-		<section class="panel">
+		<section class="panel pages-panel">
 			<div class="pages-head">
-				<h2>分P（{{ pages.length }}）</h2>
-				<button :disabled="pages.length === 0" @click="toggleAll">
+				<h2 class="section-title">分P<span class="badge">{{ pageKeyword ? filteredPages.length + '/' + pages.length : pages.length }}</span></h2>
+				<input v-model="pageKeyword" class="search" placeholder="搜索分P名 / 页码" :disabled="pages.length === 0" />
+				<button class="btn-ghost" :disabled="pages.length === 0" @click="toggleAll">
 					{{ checked.size === pages.length ? '取消全选' : '全选' }}
 				</button>
+				<button class="btn-primary" :disabled="checked.size === 0 || !probedBvid" @click="start">下载 {{ checked.size }} 首</button>
 			</div>
 			<ul class="pages">
-				<li v-for="p in pages" :key="p.page">
+				<li v-for="p in filteredPages" :key="p.page">
 					<label>
 						<input type="checkbox" :checked="checked.has(p.page)" @change="toggle(p.page)" />
 						<span class="no">{{ p.page }}</span>
 						<span class="part">{{ p.part }}</span>
 					</label>
 				</li>
+				<li v-if="pages.length > 0 && filteredPages.length === 0" class="empty">无匹配分P</li>
 			</ul>
-			<button :disabled="checked.size === 0 || !probedBvid" @click="start">下载 {{ checked.size }} 首</button>
 		</section>
 
-		<section class="panel">
-			<h2>任务队列</h2>
+		<section class="panel queue-panel">
+			<h2 class="section-title">任务队列<span class="badge">{{ tasks.length }}</span></h2>
 			<ul class="tasks">
 				<li v-for="t in tasks" :key="t.id">
-					<span class="state">{{ t.state }}</span>
+					<span class="state" :data-state="t.state">{{ t.state }}</span>
 					<span class="name">{{ t.albumTitle }}（{{ t.pages.length }} 页）</span>
 					<span class="bar"><i :style="{ width: Math.min(t.percent, 100) + '%' }" /></span>
 					<span class="speed">{{ t.state === 'downloading' ? formatSpeed(t.speedBps) : '' }}</span>
-					<button v-if="t.state === 'pending' || t.state === 'downloading'" @click="cancelTask(t.id).then(refresh)">
+					<button v-if="t.state === 'pending' || t.state === 'downloading'" class="btn-danger-text" @click="cancelTask(t.id).then(refresh)">
 						取消
 					</button>
 					<span v-if="t.error" class="err">{{ t.error }}</span>
 				</li>
+				<li v-if="tasks.length === 0" class="empty">暂无任务</li>
 			</ul>
 		</section>
 	</div>
 </template>
 
-<style scoped>
-.layout {
-	display: grid;
-	grid-template-columns: 1.1fr 1.2fr 1.2fr;
-	gap: 12px;
-	padding: 12px;
+<style>
+:root {
+	--primary: #27bd51;
+	--primary-hover: #20a345;
+	--primary-active: #1c8f3c;
+	--danger: #d64541;
+	--text: #22262b;
+	--muted: #7a828c;
+	--border: #d9dde3;
+	--bg: #f4f5f7;
+	--card: #ffffff;
+	--radius: 8px;
+	--shadow-sm: 0 1px 2px rgb(16 24 40 / 6%);
+}
+
+body {
+	margin: 0;
+	background: var(--bg);
+	color: var(--text);
+	font-family: system-ui, 'Segoe UI', 'Microsoft YaHei', sans-serif;
 	font-size: 13px;
 }
-.panel {
-	border: 1px solid #ddd;
-	border-radius: 8px;
-	padding: 10px;
-	min-height: 70vh;
-}
-.row {
+</style>
+
+<style scoped>
+.app {
 	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 12px;
+	height: 100vh;
+	box-sizing: border-box;
+}
+.panel {
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	box-shadow: var(--shadow-sm);
+	padding: 10px 12px;
+}
+.section-title {
+	margin: 0;
+	font-size: 13px;
+	font-weight: 600;
+	display: inline-flex;
+	align-items: center;
 	gap: 6px;
-	margin-top: 6px;
+	white-space: nowrap;
+}
+.badge {
+	font-size: 11px;
+	font-weight: 400;
+	color: var(--muted);
+	background: var(--bg);
+	border: 1px solid var(--border);
+	border-radius: 10px;
+	padding: 0 7px;
+	line-height: 16px;
+}
+button {
+	font: inherit;
+	padding: 6px 14px;
+	border-radius: var(--radius);
+	cursor: pointer;
+	transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+	white-space: nowrap;
+}
+button:active:not(:disabled) {
+	transform: translateY(1px);
+}
+button:disabled {
+	opacity: 0.5;
+	cursor: not-allowed;
+}
+.btn-primary {
+	border: 1px solid var(--primary);
+	background: var(--primary);
+	color: #fff;
+}
+.btn-primary:hover:not(:disabled) {
+	background: var(--primary-hover);
+	border-color: var(--primary-hover);
+}
+.btn-primary:active:not(:disabled) {
+	background: var(--primary-active);
+}
+.btn-ghost {
+	border: 1px solid var(--border);
+	background: transparent;
+	color: var(--text);
+}
+.btn-ghost:hover:not(:disabled) {
+	border-color: var(--primary);
+	color: var(--primary-hover);
+	background: rgb(39 189 81 / 6%);
+}
+.btn-danger-text {
+	border: none;
+	background: transparent;
+	color: var(--danger);
+	padding: 6px 8px;
+}
+.btn-danger-text:hover:not(:disabled) {
+	background: rgb(214 69 65 / 8%);
+}
+input:not([type='checkbox']) {
+	font: inherit;
+	height: 30px;
+	box-sizing: border-box;
+	padding: 0 10px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	background: var(--card);
+	color: var(--text);
+	transition: border-color 0.15s, box-shadow 0.15s;
+}
+input:not([type='checkbox']):focus {
+	outline: none;
+	border-color: var(--primary);
+	box-shadow: 0 0 0 2px rgb(39 189 81 / 18%);
+}
+input[type='checkbox'] {
+	accent-color: var(--primary);
+	margin: 0;
+}
+
+/* 上：导入条 */
+.import-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+.import-row .grow {
+	flex: 1;
+	min-width: 200px;
+}
+.import-row .out-dir {
+	width: 220px;
+}
+.mp3 {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	color: var(--muted);
+	cursor: pointer;
+	white-space: nowrap;
+}
+
+/* 中：分P主区 */
+.pages-panel {
+	flex: 1;
+	min-height: 0;
+	display: flex;
+	flex-direction: column;
 }
 .pages-head {
 	display: flex;
-	align-items: baseline;
-	justify-content: space-between;
+	align-items: center;
 	gap: 8px;
+	margin-bottom: 6px;
 }
-input[type='text'],
-section input:not([type='checkbox']) {
-	width: 100%;
-	box-sizing: border-box;
+.pages-head .search {
+	width: 180px;
+	margin-left: auto;
 }
-.pages,
-.tasks {
+.pages {
 	list-style: none;
-	margin: 8px 0;
+	margin: 0;
 	padding: 0;
-	max-height: 55vh;
+	flex: 1;
+	min-height: 0;
 	overflow: auto;
 }
-.pages li,
-.tasks li {
+.pages li label {
 	display: flex;
 	align-items: center;
-	gap: 6px;
-	padding: 3px 0;
+	gap: 8px;
+	padding: 4px 6px;
+	border-radius: 6px;
+	cursor: pointer;
+}
+.pages li label:hover {
+	background: var(--bg);
 }
 .no {
 	width: 3em;
-	color: #888;
+	color: var(--muted);
+	text-align: right;
+	flex-shrink: 0;
 }
 .part {
 	flex: 1;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+/* 下：任务队列 */
+.queue-panel .section-title {
+	margin-bottom: 6px;
+}
+.tasks {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	max-height: 180px;
+	overflow: auto;
+}
+.tasks li {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 4px 0;
+	border-top: 1px solid var(--bg);
+}
+.tasks li:first-child {
+	border-top: none;
+}
+.state {
+	width: 5.5em;
+	font-size: 11px;
+	text-transform: uppercase;
+	color: var(--muted);
+	flex-shrink: 0;
+}
+.state[data-state='done'] {
+	color: var(--primary);
+}
+.state[data-state='failed'] {
+	color: var(--danger);
+}
+.name {
+	width: 220px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	flex-shrink: 0;
 }
 .bar {
 	flex: 1;
 	height: 6px;
-	background: #eee;
+	min-width: 60px;
+	background: var(--bg);
 	border-radius: 3px;
 	overflow: hidden;
 }
 .bar i {
 	display: block;
 	height: 100%;
-	background: #27bd51;
+	background: var(--primary);
+	border-radius: 3px;
+	transition: width 0.2s;
 }
-.state {
-	width: 6em;
-	text-transform: uppercase;
+.speed {
+	width: 5em;
 	font-size: 11px;
-	color: #666;
+	color: var(--muted);
+	text-align: right;
+	flex-shrink: 0;
 }
 .err {
-	color: #d33;
+	color: var(--danger);
+	margin: 4px 0 0;
+	word-break: break-all;
 }
-button {
-	cursor: pointer;
+.tasks .err {
+	margin: 0;
+	font-size: 11px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.empty {
+	color: var(--muted);
+	padding: 8px 6px;
 }
 </style>
