@@ -18,7 +18,7 @@ use crate::engine::archive::remove_archive_line;
 use crate::engine::args::{archive_file_name, DownloadJob};
 use crate::engine::post::{
     collect_mp3_sources, convert_to_mp3_with, find_media_by_prefix, mp3_output_path,
-    probe_video_height, FfmpegConfig, VIDEO_EXTS,
+    probe_video_height, FfmpegConfig, AUDIO_EXTS, VIDEO_EXTS,
 };
 use crate::engine::runner::{run, EngineConfig, RunnerEvent};
 use crate::store::{FileState, Kind, Store, TaskOpts, TaskState};
@@ -250,6 +250,8 @@ impl Scheduler {
     /// @throws String 某页未建档或写库失败
     /// @author mkc
     /// @date 2026-12-27 16:20:00
+    /// @update mkc
+    /// @updateDate 2026-12-27 17:06:28
     pub fn enqueue(
         &self,
         album_id: i64,
@@ -276,10 +278,9 @@ impl Scheduler {
             self.store.ensure_track_file(track.id, kind)?;
             let task_id = self.store.insert_task(track.id, kind, opts)?;
             ids.push((task_id, track.id));
-        }
-        if let Some(tx) = self.tx.lock().unwrap().as_ref() {
-            for (task_id, _) in &ids {
-                let _ = tx.send(*task_id);
+            // 插入成功即唤醒：后续页写库失败时，已落库的行不致于滞留到重启
+            if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+                let _ = tx.send(task_id);
             }
         }
         Ok(ids)
@@ -739,6 +740,8 @@ async fn fetch_danmaku_page(
 /// @return 产物路径；无产物 None
 /// @author mkc
 /// @date 2026-12-27 16:20:00
+/// @update mkc
+/// @updateDate 2026-12-27 17:06:28
 fn locate_artifact(dir: &Path, page: u32, video: bool, convert_mp3: bool) -> Option<PathBuf> {
     if video {
         return find_media_by_prefix(dir, page, &VIDEO_EXTS);
@@ -747,7 +750,7 @@ fn locate_artifact(dir: &Path, page: u32, video: bool, convert_mp3: bool) -> Opt
         return find_media_by_prefix(dir, page, &["mp3"])
             .or_else(|| find_media_by_prefix(dir, page, &["m4a", "m4s"]));
     }
-    find_media_by_prefix(dir, page, &["m4a", "m4s", "mp3"])
+    find_media_by_prefix(dir, page, &AUDIO_EXTS)
 }
 
 /// 后置步骤间的进度脉冲：只重发库内当前 percent，不伪造数值。
@@ -1048,6 +1051,24 @@ mod tests {
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].state, FileState::Pending);
         }
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn enqueue_wakes_channel_per_insert() {
+        // 入队即唤醒：3 页全部成功后通道内已有 3 个 id，与返回顺序一致且不多投
+        let db = tmp_db("wake-per-insert");
+        let dir = tmp_dir("wake-per-insert");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Wk", &dir, 3);
+        let (sched, mut rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp.ps1"), FfmpegConfig::default());
+        let ids = sched.enqueue(album_id, &[1, 2, 3], Kind::Audio, &opts_for(&dir)).unwrap();
+        let woke = drain_ids(&mut rx);
+        assert_eq!(woke, ids.iter().map(|(t, _)| *t).collect::<Vec<_>>());
+        assert!(drain_ids(&mut rx).is_empty(), "唤醒不重复投递");
         drop(sched);
         drop(store);
         cleanup_db(&db);

@@ -18,6 +18,9 @@ use super::tools::{resolve_tool, tool_missing_hint};
 /// 视频产物扩展名集合（yt-dlp 合并输出与直下容器）。
 pub const VIDEO_EXTS: [&str; 5] = ["mp4", "mkv", "webm", "flv", "m4v"];
 
+/// 音频产物扩展名集合：转码前 m4a / 分段残留 m4s / 转码后 mp3。
+pub const AUDIO_EXTS: [&str; 3] = ["m4a", "m4s", "mp3"];
+
 /// ffmpeg 可执行与前置参数：测试注入假脚本，生产默认 `ffmpeg` 无前缀。
 ///
 /// @author mkc

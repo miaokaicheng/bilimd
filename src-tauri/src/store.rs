@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::archive::read_archive_set;
 use crate::engine::args::archive_file_name;
-use crate::engine::post::{find_media_by_prefix, VIDEO_EXTS};
+use crate::engine::post::{find_media_by_prefix, AUDIO_EXTS, VIDEO_EXTS};
 
 /// 建库 schema：五条表 + 任务状态索引，全部 IF NOT EXISTS 保证 open 幂等。
 /// created_at/updated_at 一律由 SQL 侧 datetime('now') 生成，Rust 不造时间字符串。
@@ -66,9 +66,6 @@ CREATE TABLE IF NOT EXISTS settings (
 /// 任务列读取顺序统一入口，map_task_row 与各查询共用。
 const TASK_COLUMNS: &str =
     "id, track_id, kind, opts_json, state, progress, speed_bps, attempts, error";
-
-/// 音频产物扩展名集合：转码前 m4a / 转码后 mp3。
-const AUDIO_EXTS: [&str; 2] = ["m4a", "mp3"];
 
 /// 下载模式：音频 / 视频。
 ///

@@ -14,6 +14,7 @@
 - **cookies 登录态**：手动选择 `cookies.txt` 后解锁 720P/1080P 视频源，界面实时显示登录状态
 - **弹幕下载**：视频模式可选，每分P存为 `NNN-曲名.xml`（通用格式，弹弹play / Aerys 等可直接读取或转 ASS）
 - **进度回显**：队列显示 视频轨 → 音频轨 → 合并中 阶段与实时速率；下载完成后分P行自动标注真实分辨率
+- **任务持久化（M2）**：SQLite 落库任务与媒体库，重启自动续队未完成任务；任务历史跨专辑保留，支持行级取消与失败重试；内置最简媒体库浏览（专辑/曲目/产物状态）
 - **绿色分发**：`bilimd.exe + yt-dlp.exe + ffmpeg.exe` 同目录即用，无需安装、无需配置 PATH
 
 ## 快速开始
@@ -93,18 +94,18 @@ Vue 3 UI (WebView2)
 Rust 核心
   bili    → api.bilibili.com（view/pagelist/弹幕/nav）
   engine  → yt-dlp / ffmpeg 子进程装配与输出解析
-  queue   → 内存任务队列（状态机 + 后置步骤）
-  settings→ cookies 路径持久化（JSON）
+  store   → SQLite 持久化（rusqlite bundled，WAL；album/track/track_file/download_task/settings 五表）
+  queue   → track×kind DB 调度器（状态机 + 后置步骤 + 启动续队）
    │
-D:\Music\<专辑>\NNN-曲名.m4a|mp4 + archive*.txt
+D:\Music\<专辑>\NNN-曲名.m4a|mp4 + archive*.txt + %APPDATA% 下 bilimd.db
 ```
 
-模块依赖单向：`commands → {bili, engine, queue} → settings`。
+模块依赖单向：`commands → {bili, engine, queue} → store`。
 
 ## 开发
 
 ```bash
-cd src-tauri && cargo test    # 95 个测试（参数装配/输出解析/队列状态机/cookies解析等）
+cd src-tauri && cargo test    # 115 个测试（参数装配/输出解析/队列状态机/SQLite 存储/cookies解析等）
 pnpm build                    # vue-tsc 类型检查 + 前端构建
 ```
 
@@ -133,9 +134,10 @@ archive 命中直接跳过（显示 已下载），这是去重设计；想换�
 - 本项目代码：MIT
 - yt-dlp：Unlicense（公共域）
 - ffmpeg（gyan.dev essentials 构建）：GPL v3
+- rusqlite：MIT / SQLite：公共领域
 
 ## 路线图
 
-- **M2**：SQLite 持久化、按曲目级任务状态与重试、设置页
+- **M2**（已完成）：SQLite 持久化、按曲目级任务状态与重试、设置页
 - **M3**：媒体库浏览、音频标签写入（title/artist/album/封面）
 - **M4**：收藏夹/UP主/合集多来源入口、安装包随包携带引擎

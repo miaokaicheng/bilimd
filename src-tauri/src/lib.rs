@@ -18,9 +18,9 @@ use tauri::Manager;
 /// @author mkc
 /// @date 2026-12-27 11:23:40
 /// @update mkc
-/// @updateDate 2026-12-27 17:54:30
-/// @update mkc
 /// @updateDate 2026-12-27 16:12:00
+/// @update mkc
+/// @updateDate 2026-12-27 17:54:30
 pub struct AppState {
     pub bili: Arc<BiliClient>,
     pub sched: Arc<Scheduler>,

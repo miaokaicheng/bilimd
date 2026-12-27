@@ -50,8 +50,8 @@ const pages = ref<PageInfo[]>([]);
 const checked = ref<Set<number>>(new Set());
 const probedBvid = ref('');
 const tasks = ref<TaskView[]>([]);
-/** 页码 → 最近一次进度百分比，仅下载中当前页展示用 */
-const pageProgress = ref<Map<number, number>>(new Map());
+/** 专辑键(bvid:page) → 最近一次进度百分比，仅下载中当前页展示用；按专辑隔离避免不同 bvid 同页码互相覆盖 */
+const pageProgress = ref<Map<string, number>>(new Map());
 /** 任务 id → 当前正在下载的分P页码（来自进度事件的 page 字段） */
 const downloadingPage = ref<Map<number, number>>(new Map());
 /** 视频+页码 → 产物实际视频高度（px），来自分辨率事件与任务快照合并；按视频隔离避免不同 bvid 同页码互相覆盖 */
@@ -110,6 +110,8 @@ function hkey(bvid: string, page: number): string {
  * @updateDate 2026-12-27 14:13:24
  * @update mkc
  * @updateDate 2026-12-27 16:43:56
+ * @update mkc
+ * @updateDate 2026-12-27 17:06:28
  */
 const pageStatus = computed(() => {
 	const m = new Map<number, { cls: string; text: string }>();
@@ -133,9 +135,12 @@ const pageStatus = computed(() => {
 			m.set(p, { cls: 'st-skip', text: withRes('已下载', p) });
 		}
 	}
-	// 任务流覆盖：仅当前模式的任务行参与，反序遍历使新行盖旧行
+	// 任务流覆盖：仅当前专辑当前模式的任务行参与（历史含其他专辑同页码任务，不按 bvid 过滤会互相串页），反序遍历使新行盖旧行
 	for (let i = tasks.value.length - 1; i >= 0; i--) {
 		const t = tasks.value[i];
+		if (t.bvid !== probedBvid.value) {
+			continue;
+		}
 		if ((t.kind === 'video') !== isVideo) {
 			continue;
 		}
@@ -151,7 +156,7 @@ const pageStatus = computed(() => {
 				if (active != null && p < active) {
 					m.set(p, { cls: 'st-done', text: withRes('已完成', p) });
 				} else if (p === active) {
-					const pct = singleFallback ? t.percent : pageProgress.value.get(p);
+					const pct = singleFallback ? t.percent : pageProgress.value.get(hkey(t.bvid, p));
 					m.set(p, { cls: 'st-downloading', text: pct != null ? `下载中 ${pct.toFixed(0)}%` : '下载中' });
 				} else {
 					m.set(p, { cls: 'st-queued', text: '等待' });
@@ -221,11 +226,11 @@ async function refresh() {
 		}
 	}
 	// 任务离开下载中（完成/失败/取消或已删除）时清掉活跃页与页级进度记录，避免状态推导用到过期页码
-	const stillDownloading = new Set<number>();
+	const stillDownloading = new Set<string>();
 	for (const t of tasks.value) {
 		if (t.state === 'downloading') {
 			for (const p of t.pages) {
-				stillDownloading.add(p);
+				stillDownloading.add(hkey(t.bvid, p));
 			}
 		}
 	}
@@ -235,9 +240,9 @@ async function refresh() {
 			downloadingPage.value.delete(id);
 		}
 	}
-	for (const page of pageProgress.value.keys()) {
-		if (!stillDownloading.has(page)) {
-			pageProgress.value.delete(page);
+	for (const key of pageProgress.value.keys()) {
+		if (!stillDownloading.has(key)) {
+			pageProgress.value.delete(key);
 		}
 	}
 	await hydrateTracks();
@@ -593,14 +598,16 @@ function queueCellText(t: TaskView): string {
 onMounted(async () => {
 	const u1 = await onProgress((p) => {
 		const t = tasks.value.find((x) => x.id === p.taskId);
-		if (t) {
-			t.percent = p.percent;
-			t.speedBps = p.speedBps;
-			t.phase = p.phase;
+		if (!t) {
+			return;
 		}
+		t.percent = p.percent;
+		t.speedBps = p.speedBps;
+		t.phase = p.phase;
+		// 进度按任务行解析 bvid 后再入表：事件只带 taskId，未解析到任务时丢弃等下次 refresh
 		if (p.page != null) {
 			downloadingPage.value.set(p.taskId, p.page);
-			pageProgress.value.set(p.page, p.percent);
+			pageProgress.value.set(hkey(t.bvid, p.page), p.percent);
 		}
 	});
 	const u2 = await onQueueChanged(() => refresh());
