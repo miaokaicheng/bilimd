@@ -1,0 +1,352 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use tauri::Emitter;
+use tokio::sync::mpsc;
+
+use crate::engine::args::DownloadJob;
+use crate::engine::runner::{run, EngineConfig, RunnerEvent};
+
+/// 任务状态机取值：排队 → 下载中 → 完成/失败，archive 全覆盖则直接跳过。
+///
+/// @author mkc
+/// @date 2026-12-27 11:21:05
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskState {
+    Pending,
+    Downloading,
+    Done,
+    Failed,
+    Skipped,
+}
+
+/// 队列任务：前端 TaskView 即本结构的 camelCase 序列化。
+///
+/// @author mkc
+/// @date 2026-12-27 11:21:05
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub id: i64,
+    pub bvid: String,
+    pub album_title: String,
+    pub pages: Vec<u32>,
+    pub out_dir: PathBuf,
+    pub multi_part: bool,
+    pub state: TaskState,
+    pub percent: f64,
+    pub speed_bps: Option<f64>,
+    pub error: Option<String>,
+}
+
+/// `task://progress` 事件载荷。
+///
+/// @author mkc
+/// @date 2026-12-27 11:21:05
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgressEvent {
+    task_id: i64,
+    percent: f64,
+    speed_bps: Option<f64>,
+    eta_s: Option<u64>,
+}
+
+/// `task://state` 事件载荷。
+///
+/// @author mkc
+/// @date 2026-12-27 11:21:05
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StateEvent {
+    task_id: i64,
+    state: TaskState,
+    error: Option<String>,
+}
+
+/// 进程内任务队列：全局串行执行（同时最多 1 个 yt-dlp），SQLite 版在 M2 替换。
+///
+/// @author mkc
+/// @date 2026-12-27 11:21:05
+pub struct Queue {
+    next_id: AtomicI64,
+    tasks: Mutex<Vec<Task>>,
+    cancel_flags: Mutex<HashMap<i64, Arc<AtomicBool>>>,
+    tx: Mutex<Option<mpsc::UnboundedSender<i64>>>,
+}
+
+impl Queue {
+    /// 构造队列并绑定 worker 通道发送端。
+    ///
+    /// @param tx 任务 id 出队通道，enqueue 成功后向其投递
+    /// @return 可跨线程共享的队列句柄
+    /// @author mkc
+    /// @date 2026-12-27 11:21:05
+    pub fn new(tx: mpsc::UnboundedSender<i64>) -> Arc<Self> {
+        Arc::new(Self {
+            next_id: AtomicI64::new(1),
+            tasks: Mutex::new(Vec::new()),
+            cancel_flags: Mutex::new(HashMap::new()),
+            tx: Mutex::new(Some(tx)),
+        })
+    }
+
+    /// 测试专用构造：通道接收端立即丢弃，投递失败静默。
+    ///
+    /// @return 未接 worker 的独立队列
+    /// @author mkc
+    /// @date 2026-12-27 11:21:05
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Arc<Self> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        Self::new(tx)
+    }
+
+    /// 入队一个视频的分P下载：archive 已覆盖的页被剔除，全部覆盖则直接 Skipped。
+    ///
+    /// @param bvid 视频号
+    /// @param album_title 专辑名（同时是目录名的来源展示）
+    /// @param out_dir 专辑目录
+    /// @param pages 勾选页码
+    /// @param archived 启动时从 archive.txt 读出的已下集合
+    /// @param multi_part 视频本身是否多分P（决定命令行 parse-metadata，与勾选数量无关）
+    /// @return 新任务 id（M1 恒为单任务）
+    /// @author mkc
+    /// @date 2026-12-27 11:21:05
+    pub fn enqueue(
+        &self,
+        bvid: &str,
+        album_title: &str,
+        out_dir: &Path,
+        pages: &[u32],
+        archived: &HashSet<(String, u32)>,
+        multi_part: bool,
+    ) -> Vec<i64> {
+        let kept: Vec<u32> = pages
+            .iter()
+            .copied()
+            .filter(|p| !archived.contains(&(bvid.to_string(), *p)))
+            .collect();
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let all_skipped = kept.is_empty();
+        let task = Task {
+            id,
+            bvid: bvid.to_string(),
+            album_title: album_title.to_string(),
+            pages: if all_skipped { pages.to_vec() } else { kept },
+            out_dir: out_dir.to_path_buf(),
+            multi_part,
+            state: if all_skipped { TaskState::Skipped } else { TaskState::Pending },
+            percent: if all_skipped { 100.0 } else { 0.0 },
+            speed_bps: None,
+            error: None,
+        };
+        self.tasks.lock().unwrap().push(task);
+        if !all_skipped {
+            if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+                let _ = tx.send(id);
+            }
+        }
+        vec![id]
+    }
+
+    /// 快照当前全部任务（前端轮询 list_tasks 用）。
+    ///
+    /// @return 任务克隆列表，按入队顺序
+    /// @author mkc
+    /// @date 2026-12-27 11:21:05
+    pub fn list(&self) -> Vec<Task> {
+        self.tasks.lock().unwrap().clone()
+    }
+
+    /// 按 id 取任务快照。
+    ///
+    /// @param id 任务号
+    /// @return 任务克隆
+    /// @throws panic id 不存在时直接 panic（id 全部来自本队列，属程序性错误）
+    /// @author mkc
+    /// @date 2026-12-27 11:21:05
+    pub fn get(&self, id: i64) -> Task {
+        self.tasks.lock().unwrap().iter().find(|t| t.id == id).cloned().expect("task not found")
+    }
+
+    /// 取消任务：排队中直接置 Failed(取消)；执行中通过标志位杀子进程。
+    ///
+    /// @param id 任务号
+    /// @author mkc
+    /// @date 2026-12-27 11:21:05
+    pub fn cancel(&self, id: i64) {
+        let flag = self.cancel_flags.lock().unwrap().get(&id).cloned();
+        let mut tasks = self.tasks.lock().unwrap();
+        if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+            if t.state == TaskState::Pending {
+                t.state = TaskState::Failed;
+                t.error = Some("已取消（尚未开始）".into());
+                return;
+            }
+        }
+        drop(tasks);
+        if let Some(f) = flag {
+            f.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// 更新任务状态与错误信息（worker 内部迁移用）。
+    ///
+    /// @param id 任务号
+    /// @param state 目标状态
+    /// @param error 失败原因；非 Failed 传 None
+    /// @author mkc
+    /// @date 2026-12-27 11:21:05
+    fn set_state(&self, id: i64, state: TaskState, error: Option<String>) {
+        let mut tasks = self.tasks.lock().unwrap();
+        if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+            t.state = state;
+            t.error = error;
+        }
+    }
+
+    /// 更新任务进度字段（不触发事件，emit 由 worker 直接做）。
+    ///
+    /// @param id 任务号
+    /// @param percent 百分比 0-100
+    /// @param speed 瞬时速率（字节/秒），未知传 None
+    /// @author mkc
+    /// @date 2026-12-27 11:21:05
+    fn set_progress(&self, id: i64, percent: f64, speed: Option<f64>) {
+        let mut tasks = self.tasks.lock().unwrap();
+        if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+            t.percent = percent;
+            t.speed_bps = speed;
+        }
+    }
+}
+
+/// 消费队列 id 的工作协程：同一时刻只 run 一个子进程（spec §7.2）。
+///
+/// @param app 事件出口句柄
+/// @param q 任务队列共享句柄
+/// @param rx 入队 id 通道接收端，所有权随协程移入
+/// @author mkc
+/// @date 2026-12-27 11:21:05
+pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::UnboundedReceiver<i64>) {
+    tauri::async_runtime::spawn(async move {
+        while let Some(id) = rx.recv().await {
+            if q.get(id).state != TaskState::Pending {
+                continue; // 排队中已被取消
+            }
+            let task = q.get(id);
+            q.set_state(id, TaskState::Downloading, None);
+            emit_state(&app, id, TaskState::Downloading, None);
+            let cancel = Arc::new(AtomicBool::new(false));
+            q.cancel_flags.lock().unwrap().insert(id, cancel.clone());
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RunnerEvent>();
+            let job = DownloadJob {
+                bvid: task.bvid.clone(),
+                pages: task.pages.clone(),
+                out_dir: task.out_dir.clone(),
+                album_title: task.album_title.clone(),
+                multi_part: task.multi_part,
+            };
+            // run 的入参按引用消费，借用不能跨 tokio::spawn 的 'static 边界，
+            // 故 job/cfg/cancel/tx 全部 move 进子协程内部再取引用
+            let cfg = EngineConfig::default();
+            let handle = tokio::spawn(async move {
+                run(id, &job, &cfg, cancel, ev_tx).await;
+            });
+            let mut result = Ok(());
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    RunnerEvent::Progress { progress, .. } => {
+                        q.set_progress(id, progress.percent, progress.speed_bps);
+                        let _ = app.emit(
+                            "task://progress",
+                            ProgressEvent {
+                                task_id: id,
+                                percent: progress.percent,
+                                speed_bps: progress.speed_bps,
+                                eta_s: progress.eta_s,
+                            },
+                        );
+                    }
+                    RunnerEvent::Finished { result: r, .. } => {
+                        result = r;
+                        break;
+                    }
+                }
+            }
+            handle.await.ok();
+            q.cancel_flags.lock().unwrap().remove(&id);
+            if result.is_ok() {
+                // 成功后把本次页码补写进内存视图即可；文件行由 yt-dlp 自己追加
+                q.set_state(id, TaskState::Done, None);
+                emit_state(&app, id, TaskState::Done, None);
+            } else {
+                let err = result.unwrap_err();
+                q.set_state(id, TaskState::Failed, Some(err.clone()));
+                emit_state(&app, id, TaskState::Failed, Some(err));
+            }
+            let _ = app.emit("queue://changed", ());
+        }
+    });
+}
+
+/// 发 `task://state` 事件并顺带刷新队列视图。
+///
+/// @param app 事件出口句柄
+/// @param id 任务号
+/// @param state 新状态
+/// @param error 失败原因；非 Failed 传 None
+/// @author mkc
+/// @date 2026-12-27 11:21:05
+fn emit_state(app: &tauri::AppHandle, id: i64, state: TaskState, error: Option<String>) {
+    let _ = app.emit("task://state", StateEvent { task_id: id, state, error });
+    let _ = app.emit("queue://changed", ());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job_pages() -> Vec<u32> {
+        vec![1, 2, 3]
+    }
+
+    #[test]
+    fn pages_all_in_archive_yield_skipped_task() {
+        let q = Queue::new_for_test();
+        let mut archived = std::collections::HashSet::new();
+        for p in job_pages() {
+            archived.insert(("BV1X".to_string(), p));
+        }
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true);
+        assert_eq!(ids.len(), 1);
+        let t = q.get(ids[0]);
+        assert_eq!(t.state, TaskState::Skipped);
+    }
+
+    #[test]
+    fn partial_archive_pages_narrow_the_job() {
+        let q = Queue::new_for_test();
+        let mut archived = std::collections::HashSet::new();
+        archived.insert(("BV1X".to_string(), 2u32));
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true);
+        let t = q.get(ids[0]);
+        assert_eq!(t.pages, vec![1, 3]);
+        assert_eq!(t.state, TaskState::Pending);
+    }
+
+    #[test]
+    fn cancel_pending_marks_failed_cancelled() {
+        let q = Queue::new_for_test();
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true);
+        q.cancel(ids[0]);
+        let t = q.get(ids[0]);
+        assert_eq!(t.state, TaskState::Failed);
+        assert!(t.error.unwrap().contains("取消"));
+    }
+}
