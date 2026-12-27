@@ -12,7 +12,7 @@
 
 - 音频模式行为完全不变（默认模式，`-f 30280/ba`，产物 m4a）。
 - 视频模式：`-f "bv*+ba/b" --merge-output-format mp4`，产物 `NNN-曲名.mp4`；匿名最高约 480P，登录后 1080P（不承诺大会员专属）。
-- archive 行格式与去重语义不变（与格式无关）；同目录同分P音频/视频互斥由 archive 天然保证（先下的那种会跳过另一种——已知取舍，UI 提示）。
+- archive 去重按格式分档：音频 `archive.txt`（与命令行脚本共用口径不变），视频 `archive_video.txt`；同一分P音频/视频互不影响（用户 2026-12-27 指示，覆盖上一稿的互斥取舍）。yt-dlp `--download-archive` 按模式指向对应文件，enqueue 过滤读对应文件。
 - cookies 仅透传给 yt-dlp `--cookies <path>`；nav 检测需解析 Netscape 格式拼 Cookie 头。
 - 设置持久化：`<config_dir>/bilimd/settings.json`（dirs::config_dir），字段 `cookie_path: Option<String>`；损坏/缺失按空处理。
 - 单进程约束、200ms 闸门、CR 切分读取等既有不变量不动。
