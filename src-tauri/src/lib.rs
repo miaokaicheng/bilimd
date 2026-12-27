@@ -26,6 +26,7 @@ pub fn run() {
     let q2 = queue.clone();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             let handle = app.handle().clone();
             spawn_worker(handle, q2.clone(), rx);

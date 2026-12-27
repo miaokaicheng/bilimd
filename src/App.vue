@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { open } from '@tauri-apps/plugin-dialog';
 import {
 	cancelTask,
 	enqueue,
@@ -43,6 +44,9 @@ const filteredPages = computed(() => {
 	return pages.value.filter((p) => p.part.toLowerCase().includes(kw) || String(p.page).includes(kw));
 });
 
+/** 全选复选框勾选态：有分P且全部分P均已勾选。 */
+const allChecked = computed(() => pages.value.length > 0 && checked.value.size === pages.value.length);
+
 async function refresh() {
 	tasks.value = await listTasks();
 }
@@ -80,6 +84,14 @@ async function start() {
 		await refresh();
 	} catch (e) {
 		probeError.value = String(e);
+	}
+}
+
+// 选择输出根目录：取消选择不改动现值
+async function pickDir() {
+	const dir = await open({ directory: true });
+	if (dir) {
+		outRoot.value = dir;
 	}
 }
 
@@ -135,12 +147,15 @@ onBeforeUnmount(() => {
 			<div class="import-row">
 				<h2 class="section-title">导入</h2>
 				<input v-model="url" class="grow" placeholder="粘贴 B 站视频链接" @keyup.enter="probe" />
+				<button class="btn-primary" :disabled="probing || !url" @click="probe">{{ probing ? '解析中…' : '解析' }}</button>
+			</div>
+			<div class="import-row">
 				<input v-model="outRoot" class="out-dir" placeholder="输出根目录" />
+				<button class="btn-ghost" @click="pickDir">浏览…</button>
 				<label class="mp3">
 					<input v-model="convertMp3" type="checkbox" />
 					<span>转 mp3</span>
 				</label>
-				<button class="btn-primary" :disabled="probing || !url" @click="probe">{{ probing ? '解析中…' : '解析' }}</button>
 			</div>
 			<p v-if="probeError" class="err">{{ probeError }}</p>
 		</section>
@@ -149,9 +164,10 @@ onBeforeUnmount(() => {
 			<div class="pages-head">
 				<h2 class="section-title">分P<span class="badge">{{ pageKeyword ? filteredPages.length + '/' + pages.length : pages.length }}</span></h2>
 				<input v-model="pageKeyword" class="search" placeholder="搜索分P名 / 页码" :disabled="pages.length === 0" />
-				<button class="btn-ghost" :disabled="pages.length === 0" @click="toggleAll">
-					{{ checked.size === pages.length ? '取消全选' : '全选' }}
-				</button>
+				<label class="select-all">
+					<input type="checkbox" :checked="allChecked" :disabled="pages.length === 0" @change="toggleAll" />
+					<span>全选</span>
+				</label>
 				<button class="btn-primary" :disabled="checked.size === 0 || !probedBvid" @click="start">下载 {{ checked.size }} 首</button>
 			</div>
 			<ul class="pages">
@@ -286,6 +302,7 @@ button:disabled {
 	background: transparent;
 	color: var(--danger);
 	padding: 6px 8px;
+	flex: 0 0 auto;
 }
 .btn-danger-text:hover:not(:disabled) {
 	background: rgb(214 69 65 / 8%);
@@ -312,6 +329,9 @@ input[type='checkbox'] {
 }
 
 /* 上：导入条 */
+.import-bar .import-row + .import-row {
+	margin-top: 8px;
+}
 .import-row {
 	display: flex;
 	align-items: center;
@@ -322,7 +342,8 @@ input[type='checkbox'] {
 	min-width: 200px;
 }
 .import-row .out-dir {
-	width: 220px;
+	flex: 1;
+	min-width: 200px;
 }
 .mp3 {
 	display: inline-flex;
@@ -349,6 +370,19 @@ input[type='checkbox'] {
 .pages-head .search {
 	width: 180px;
 	margin-left: auto;
+}
+.select-all {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	cursor: pointer;
+	white-space: nowrap;
+	color: var(--text);
+	user-select: none;
+}
+.select-all:has(input:disabled) {
+	color: var(--muted);
+	cursor: not-allowed;
 }
 .pages {
 	list-style: none;
@@ -404,11 +438,11 @@ input[type='checkbox'] {
 	border-top: none;
 }
 .state {
-	width: 5.5em;
+	flex: 0 0 auto;
+	min-width: 7.5em;
 	font-size: 11px;
 	text-transform: uppercase;
 	color: var(--muted);
-	flex-shrink: 0;
 }
 .state[data-state='done'] {
 	color: var(--primary);
@@ -417,16 +451,16 @@ input[type='checkbox'] {
 	color: var(--danger);
 }
 .name {
-	width: 220px;
+	flex: 2 1 0;
+	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
-	flex-shrink: 0;
 }
 .bar {
-	flex: 1;
-	height: 6px;
+	flex: 1.5 1 0;
 	min-width: 60px;
+	height: 6px;
 	background: var(--bg);
 	border-radius: 3px;
 	overflow: hidden;
@@ -439,11 +473,11 @@ input[type='checkbox'] {
 	transition: width 0.2s;
 }
 .speed {
-	width: 5em;
+	flex: 0 0 auto;
+	min-width: 5em;
 	font-size: 11px;
 	color: var(--muted);
 	text-align: right;
-	flex-shrink: 0;
 }
 .err {
 	color: var(--danger);
@@ -452,6 +486,8 @@ input[type='checkbox'] {
 }
 .tasks .err {
 	margin: 0;
+	flex: 1 1 auto;
+	min-width: 0;
 	font-size: 11px;
 	overflow: hidden;
 	text-overflow: ellipsis;
