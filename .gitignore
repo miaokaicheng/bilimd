@@ -27,3 +27,6 @@ dist-ssr
 
 # 手动拷贝的发布产物
 /release/
+
+# 本地压缩包
+/release.7z
