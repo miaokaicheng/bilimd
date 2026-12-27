@@ -8,7 +8,7 @@ use tauri::Emitter;
 use tokio::sync::mpsc;
 
 use crate::engine::args::DownloadJob;
-use crate::engine::post::convert_to_mp3;
+use crate::engine::post::{collect_mp3_sources, convert_to_mp3, mp3_output_path};
 use crate::engine::runner::{run, EngineConfig, RunnerEvent};
 
 /// 任务状态机取值：排队 → 下载中 → 完成/失败，archive 全覆盖则直接跳过。
@@ -110,7 +110,8 @@ impl Queue {
         Self::new(tx)
     }
 
-    /// 入队一个视频的分P下载：archive 已覆盖的页被剔除，全部覆盖则直接 Skipped。
+    /// 入队一个视频的分P下载：archive 已覆盖的页被剔除，全部覆盖且不开转码才直接 Skipped。
+    /// 全被 archive 覆盖但开了转码时仍走 Pending（下载阶段靠 archive 快速空跑，转码阶段补产物）。
     ///
     /// @param bvid 视频号
     /// @param album_title 专辑名（同时是目录名的来源展示）
@@ -124,6 +125,8 @@ impl Queue {
     /// @date 2026-12-27 11:21:05
     /// @update mkc
     /// @updateDate 2026-12-27 11:53:10
+    /// @update mkc
+    /// @updateDate 2026-12-27 12:00:31
     pub fn enqueue(
         &self,
         bvid: &str,
@@ -140,12 +143,13 @@ impl Queue {
             .filter(|p| !archived.contains(&(bvid.to_string(), *p)))
             .collect();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let all_skipped = kept.is_empty();
+        // 转码开启时即使全部页已在 archive 也要派发任务：转码失败重试正是这种场景
+        let all_skipped = kept.is_empty() && !convert_mp3;
         let task = Task {
             id,
             bvid: bvid.to_string(),
             album_title: album_title.to_string(),
-            pages: if all_skipped { pages.to_vec() } else { kept },
+            pages: if kept.is_empty() { pages.to_vec() } else { kept },
             out_dir: out_dir.to_path_buf(),
             multi_part,
             convert_mp3,
@@ -337,19 +341,22 @@ pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::Unbounde
     });
 }
 
-/// 把本任务勾选页在专辑目录内的 m4a/m4s 产物逐条转码为 mp3。
-/// 页码按 `NNN-` 三位前缀匹配文件名；目录缺失或某页无对应产物跳过不报错（下载侧 --ignore-errors 可能留下空洞）。
-/// 任一文件转码失败即整体报错并保留全部原始文件（含已转出的 mp3），由调用方迁移到 Failed；
+/// 把本任务勾选页在专辑目录内的 m4a/m4s 产物逐条转码为 mp3（产物收集见 collect_mp3_sources）。
+/// 目录缺失或某页无对应产物跳过不报错（下载侧 --ignore-errors 可能留下空洞）。
+/// 任一文件失败或转码途中取消：删除本次刚产出的 mp3（半截产物若留下，重入队会被
+/// 幂等短路当成成功），再整体报错；重码失败的源文件全保留。
 /// 全部成功才由调用方迁移到 Done。进度事件只重发当前 percent 不伪造数值，状态迁移仍走 emit_state。
 ///
 /// @param app 事件出口句柄
 /// @param q 任务队列共享句柄（读当前任务快照的 percent）
 /// @param id 任务号
 /// @param task try_begin 时的任务快照（取 pages 与 out_dir）
-/// @param cancel 取消标志位；逐文件之间检查，置位即以取消收尾
+/// @param cancel 取消标志位；每个文件转码前后各查一次，置位即清理并以取消收尾
 /// @return 全部转码成功返回 Ok(())；失败或取消返回 Err（转码文案）
 /// @author mkc
 /// @date 2026-12-27 11:53:10
+/// @update mkc
+/// @updateDate 2026-12-27 12:00:31
 async fn convert_task_mp3(
     app: &tauri::AppHandle,
     q: &Arc<Queue>,
@@ -357,29 +364,33 @@ async fn convert_task_mp3(
     task: &Task,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    for &page in &task.pages {
+    let sources = collect_mp3_sources(&task.out_dir, &task.pages);
+    for path in sources {
         if cancel.load(Ordering::SeqCst) {
             return Err("已取消（转码阶段）".into());
         }
-        let prefix = format!("{page:03}-");
-        let Ok(entries) = std::fs::read_dir(&task.out_dir) else { continue };
-        for e in entries.flatten() {
-            let path = e.path();
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string();
-            if !name.starts_with(&prefix) {
-                continue;
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        let output = mp3_output_path(&path);
+        // 转码前已存在的 mp3 是早前成功产物，取消/失败时不得回收
+        let pre_existing = output.exists();
+        let cleanup_partial = |out: &Path| {
+            if !pre_existing {
+                std::fs::remove_file(out).ok();
             }
-            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
-            if ext != "m4a" && ext != "m4s" {
-                continue;
-            }
-            convert_to_mp3(&path).await.map_err(|err| format!("转码失败（{name}）：{err}"))?;
-            let percent = q.get(id).percent;
-            let _ = app.emit(
-                "task://progress",
-                ProgressEvent { task_id: id, percent, speed_bps: None, eta_s: None },
-            );
+        };
+        if let Err(err) = convert_to_mp3(&path).await {
+            cleanup_partial(&output);
+            return Err(format!("转码失败（{name}）：{err}"));
         }
+        if cancel.load(Ordering::SeqCst) {
+            cleanup_partial(&output);
+            return Err("已取消（转码阶段）".into());
+        }
+        let percent = q.get(id).percent;
+        let _ = app.emit(
+            "task://progress",
+            ProgressEvent { task_id: id, percent, speed_bps: None, eta_s: None },
+        );
     }
     Ok(())
 }
@@ -455,5 +466,33 @@ mod tests {
         let off = q.enqueue("BV1Y", "专辑", std::path::Path::new("D:\\tmp\\y"), &job_pages(), &Default::default(), true, false);
         assert!(q.get(on[0]).convert_mp3);
         assert!(!q.get(off[0]).convert_mp3);
+    }
+
+    #[test]
+    fn all_archived_with_convert_mp3_stays_pending_for_retry() {
+        // 转码失败后重入队：archive 已覆盖全部页，若照旧 Skipped 则永不派发、转码死路
+        let q = Queue::new_for_test();
+        let mut archived = std::collections::HashSet::new();
+        for p in job_pages() {
+            archived.insert(("BV1X".to_string(), p));
+        }
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, true);
+        let t = q.get(ids[0]);
+        assert_eq!(t.state, TaskState::Pending);
+        assert_eq!(t.pages, job_pages());
+        assert_eq!(t.percent, 0.0);
+    }
+
+    #[test]
+    fn all_archived_without_convert_mp3_skips_as_before() {
+        let q = Queue::new_for_test();
+        let mut archived = std::collections::HashSet::new();
+        for p in job_pages() {
+            archived.insert(("BV1X".to_string(), p));
+        }
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false);
+        let t = q.get(ids[0]);
+        assert_eq!(t.state, TaskState::Skipped);
+        assert_eq!(t.percent, 100.0);
     }
 }

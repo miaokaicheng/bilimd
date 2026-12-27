@@ -69,13 +69,17 @@ pub async fn convert_to_mp3(input: &Path) -> Result<PathBuf, String> {
 }
 
 /// 可注入配置的转码实现：集成测试用假 PowerShell 脚本冒充 ffmpeg。
-/// 失败只报错不删源文件（spec §9：转码失败保留原 m4a）。
+/// 失败只报错不删源文件（spec §9：转码失败保留原 m4a）；
+/// 非零退出时回收半截 mp3——进入本函数前目标必不存在（存在已在上面短路返回），
+/// 故此时磁盘上的目标一定是本次进程写坏的产物。
 ///
 /// @param input m4a/m4s 源文件路径
 /// @param cfg 可执行与前置参数
 /// @return 生成的 mp3 路径；目标已存在时直接返回旧路径
 /// @author mkc
 /// @date 2026-12-27 11:53:10
+/// @update mkc
+/// @updateDate 2026-12-27 12:00:31
 async fn convert_to_mp3_with(input: &Path, cfg: &FfmpegConfig) -> Result<PathBuf, String> {
     let output = mp3_output_path(input);
     if output.exists() {
@@ -95,12 +99,46 @@ async fn convert_to_mp3_with(input: &Path, cfg: &FfmpegConfig) -> Result<PathBuf
     let child = cmd.spawn().map_err(|e| format!("ffmpeg 启动失败：{e}"))?;
     let done = child.wait_with_output().await.map_err(|e| format!("ffmpeg 运行失败：{e}"))?;
     if !done.status.success() {
+        // 半截产物若留在磁盘，重入队会被幂等短路当成成功，必须删掉再报错
+        std::fs::remove_file(&output).ok();
         // stderr 只取尾部若干行做摘要：ffmpeg 头部横幅与逐帧进度对定位失败无益
         let tail = String::from_utf8_lossy(&done.stderr);
         let brief: Vec<&str> = tail.lines().rev().take(3).filter(|l| !l.trim().is_empty()).collect();
         return Err(format!("ffmpeg 退出码 {:?}：{}", done.status.code(), brief.join(" | ")));
     }
     Ok(output)
+}
+
+/// 收集转码源文件：目录下文件名以各页 `NNN-` 前缀开头（页码补零到 3 位，
+/// 4 位及以上页码按自然宽度匹配）且扩展名为 .m4a/.m4s 的条目，按路径升序返回。
+/// 目录不可读（不存在/无权限）返回空列表；重复页码自动去重。
+///
+/// @param dir 专辑目录
+/// @param pages 勾选页码
+/// @return 待转码的源文件路径列表（可能为空）
+/// @author mkc
+/// @date 2026-12-27 12:00:31
+pub fn collect_mp3_sources(dir: &Path, pages: &[u32]) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut prefixes: Vec<String> = pages.iter().map(|p| format!("{p:03}-")).collect();
+    prefixes.sort();
+    prefixes.dedup();
+    let mut sources = Vec::new();
+    for e in entries.flatten() {
+        let path = e.path();
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+        if ext != "m4a" && ext != "m4s" {
+            continue;
+        }
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        if prefixes.iter().any(|p| name.starts_with(p)) {
+            sources.push(path);
+        }
+    }
+    sources.sort();
+    sources
 }
 
 #[cfg(test)]
@@ -203,5 +241,58 @@ mod tests {
         assert!(input.exists(), "转码失败必须保留原 m4a");
         assert!(!dir.join("003-坏源.mp3").exists());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn failed_conversion_with_partial_output_is_cleaned_up() {
+        // 假 ffmpeg 先写出半截 mp3 再以非零退出：产物必须被回收，
+        // 否则重入队命中幂等短路会把坏文件当成功
+        let dir = std::env::temp_dir().join("bilimd-ffmpeg-partial");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("004-中断.m4a");
+        std::fs::write(&input, b"fake m4a").unwrap();
+        let cfg = fake_cfg(&fixture_dir().join("fake_ffmpeg_partial.ps1").display().to_string());
+        let err = convert_to_mp3_with(&input, &cfg).await.unwrap_err();
+        assert!(err.contains("退出码"), "期望含退出码文案，实际：{err}");
+        assert!(!dir.join("004-中断.mp3").exists(), "半截 mp3 必须删除");
+        assert!(input.exists(), "回收产物不得动源文件");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn collect_matches_prefixed_media_and_ignores_rest() {
+        let dir = std::env::temp_dir().join("bilimd-collect");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        // 页 10 → 前缀 010-：m4a/m4s 均收，其他前缀/扩展名/裸目录不收
+        // 文件名用 ASCII，避免断言依赖中文排序的字节序
+        std::fs::write(dir.join("010-a.m4a"), b"x").unwrap();
+        std::fs::write(dir.join("010-b.m4s"), b"x").unwrap();
+        std::fs::write(dir.join("010-done.mp3"), b"x").unwrap();
+        std::fs::write(dir.join("10-narrow.m4a"), b"x").unwrap();
+        std::fs::write(dir.join("011-other.m4a"), b"x").unwrap();
+        std::fs::write(dir.join("readme.txt"), b"x").unwrap();
+        let found = collect_mp3_sources(&dir, &[10, 10]);
+        assert_eq!(found, vec![dir.join("010-a.m4a"), dir.join("010-b.m4s")]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn collect_page_1000_matches_natural_width_prefix() {
+        let dir = std::env::temp_dir().join("bilimd-collect-4digit");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("1000-长目录.m4a"), b"x").unwrap();
+        std::fs::write(dir.join("999-短目录.m4a"), b"x").unwrap();
+        let found = collect_mp3_sources(&dir, &[1000]);
+        assert_eq!(found, vec![dir.join("1000-长目录.m4a")]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn collect_on_missing_dir_returns_empty() {
+        let dir = std::env::temp_dir().join("bilimd-collect-not-exist");
+        assert!(collect_mp3_sources(&dir, &[1, 2, 3]).is_empty());
     }
 }
