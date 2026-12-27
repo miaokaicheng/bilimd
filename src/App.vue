@@ -7,18 +7,25 @@ import {
 	enqueue,
 	formatSpeed,
 	getSettings,
+	listAlbums,
 	listPages,
 	listTasks,
+	listTracks,
 	onProgress,
 	onQueueChanged,
 	onResolution,
 	probeResolutions,
 	probeSource,
+	retryFailed,
 	setSettings,
+	type AlbumView,
 	type DownloadPhase,
 	type PageInfo,
 	type ProbeResult,
+	type TaskState,
 	type TaskView,
+	type TrackFileView,
+	type TrackView,
 } from './api';
 
 const url = ref('');
@@ -51,7 +58,27 @@ const downloadingPage = ref<Map<number, number>>(new Map());
 const heightMap = ref<Map<string, number>>(new Map());
 /** 已发起过按需分辨率探测的跳过任务 id，防止每次刷新重复探测 */
 const probedTaskIds = new Set<number>();
+/** 顶层视图：download=下载工作台，library=媒体库 */
+const currentView = ref<'download' | 'library'>('download');
+const albums = ref<AlbumView[]>([]);
+const selectedAlbumId = ref<number | null>(null);
+const libraryTracks = ref<TrackView[]>([]);
+const libraryLoading = ref(false);
+const libError = ref('');
+const libKeyword = ref('');
+/** 库中曲目行恢复结果：页码 → track（含音/视频文件状态），重启后分P行状态的兜底数据源 */
+const trackByPage = ref<Map<number, TrackView>>(new Map());
 let unsubs: (() => void)[] = [];
+
+/** 任务状态徽标文案；cancelled 与 skipped 分列，取消不再显示成「已下载」 */
+const stateText: Record<TaskState, string> = {
+	pending: '等待',
+	downloading: '下载中',
+	done: '已完成',
+	failed: '失败',
+	skipped: '已跳过',
+	cancelled: '已取消',
+};
 
 /**
  * 分辨率映射的复合键：同一页码在不同视频下高度不同，只用页码会互相覆盖。
@@ -67,13 +94,12 @@ function hkey(bvid: string, page: number): string {
 }
 
 /**
- * 分P行内状态：按任务状态映射到每个勾选页，下载中任务的当前页附带百分比。
+ * 分P行内状态：先按当前模式取库中曲目文件态做持久兜底（重启后不丢），
+ * 再用当前模式的任务行覆盖；list_tasks 为 id 倒序，反序遍历使最新一条任务的状态胜出。
  * 下载中任务按页码数值比较推导：活跃页之前的页已下完归为已完成，之后仍为等待；
- * 未收到进度事件（活跃页未知）时全部按等待展示；单页任务收不到分P进度事件，
- * 回退把该唯一页视为活跃页，百分比取任务整体进度。
- * 页级状态由事件流推导，后端不单独存储页面状态。
+ * 单页任务收不到分P进度事件时回退把该唯一页视为活跃页，百分比取任务整体进度。
  *
- * @return 页码 → { 行底色类, 右侧状态文案 }；无任务覆盖的页码不在表内
+ * @return 页码 → { 行底色类, 右侧状态文案 }；无任何数据覆盖的页码不在表内
  * @author mkc
  * @date 2026-12-27 12:36:35
  * @update mkc
@@ -82,6 +108,8 @@ function hkey(bvid: string, page: number): string {
  * @updateDate 2026-12-27 14:11:22
  * @update mkc
  * @updateDate 2026-12-27 14:13:24
+ * @update mkc
+ * @updateDate 2026-12-27 16:43:56
  */
 const pageStatus = computed(() => {
 	const m = new Map<number, { cls: string; text: string }>();
@@ -90,7 +118,27 @@ const pageStatus = computed(() => {
 		const h = heightMap.value.get(hkey(probedBvid.value, p));
 		return h != null ? `${text} · ${h}P` : text;
 	};
-	for (const t of tasks.value) {
+	const isVideo = video.value;
+	// 持久兜底：库中该模式的终态文件行（pending 交给任务流表达，避免盖掉下载中进度）
+	for (const [p, t] of trackByPage.value) {
+		const f = isVideo ? t.video : t.audio;
+		if (!f) {
+			continue;
+		}
+		if (f.state === 'done') {
+			m.set(p, { cls: 'st-done', text: withRes('已完成', p) });
+		} else if (f.state === 'failed') {
+			m.set(p, { cls: 'st-failed', text: '失败' });
+		} else if (f.state === 'skipped') {
+			m.set(p, { cls: 'st-skip', text: withRes('已下载', p) });
+		}
+	}
+	// 任务流覆盖：仅当前模式的任务行参与，反序遍历使新行盖旧行
+	for (let i = tasks.value.length - 1; i >= 0; i--) {
+		const t = tasks.value[i];
+		if ((t.kind === 'video') !== isVideo) {
+			continue;
+		}
 		let active = downloadingPage.value.get(t.id);
 		// 单P任务 yt-dlp 不发 "Downloading item" 事件，活跃页未知时回退为该唯一页
 		const singleFallback = active == null && t.state === 'downloading' && t.pages.length === 1;
@@ -114,8 +162,10 @@ const pageStatus = computed(() => {
 				m.set(p, { cls: 'st-done', text: withRes('已完成', p) });
 			} else if (t.state === 'failed') {
 				m.set(p, { cls: 'st-failed', text: '失败' });
-			} else {
+			} else if (t.state === 'skipped') {
 				m.set(p, { cls: 'st-skip', text: withRes('已下载', p) });
+			} else {
+				m.set(p, { cls: 'st-cancel', text: '已取消' });
 			}
 		}
 	}
@@ -190,6 +240,184 @@ async function refresh() {
 			pageProgress.value.delete(page);
 		}
 	}
+	await hydrateTracks();
+	if (currentView.value === 'library') {
+		await loadAlbums();
+		if (selectedAlbumId.value != null) {
+			await loadLibraryTracks();
+		}
+	}
+}
+
+/**
+ * 用库中曲目行恢复当前专辑的分P持久状态：probedBvid 命中已建档专辑时拉 list_tracks，
+ * 同时把视频行的持久档位并入 heightMap；未建档或接口失败按空表处理（展示退回任务流）。
+ *
+ * @return 无返回值；结果写入 trackByPage / heightMap
+ * @author mkc
+ * @date 2026-12-27 16:43:56
+ */
+async function hydrateTracks() {
+	const bvid = probedBvid.value;
+	if (!bvid) {
+		trackByPage.value = new Map();
+		return;
+	}
+	try {
+		const albumList = await listAlbums();
+		const album = albumList.find((a) => a.bvid === bvid);
+		if (!album) {
+			trackByPage.value = new Map();
+			return;
+		}
+		const list = await listTracks(album.id);
+		const next = new Map<number, TrackView>();
+		const hm = new Map<string, number>(heightMap.value);
+		for (const t of list) {
+			next.set(t.page, t);
+			if (t.video?.height != null) {
+				hm.set(hkey(bvid, t.page), t.video.height);
+			}
+		}
+		trackByPage.value = next;
+		heightMap.value = hm;
+	} catch {
+		trackByPage.value = new Map();
+	}
+}
+
+/**
+ * 切换顶层视图；进入媒体库时拉取专辑列表并默认选中首个（已有选中则刷新曲目表）。
+ *
+ * @param v 目标视图：download / library
+ * @return 无返回值；数据经 albums / libraryTracks 呈现
+ * @author mkc
+ * @date 2026-12-27 16:43:56
+ */
+async function switchView(v: 'download' | 'library') {
+	if (currentView.value === v) {
+		return;
+	}
+	currentView.value = v;
+	if (v === 'library') {
+		await loadAlbums();
+		if (selectedAlbumId.value == null && albums.value.length > 0) {
+			await selectAlbum(albums.value[0].id);
+		} else if (selectedAlbumId.value != null) {
+			await loadLibraryTracks();
+		}
+	}
+}
+
+/**
+ * 拉取媒体库专辑列表；失败写入 libError，不抛出（库视图独立报错区）。
+ *
+ * @return 无返回值
+ * @author mkc
+ * @date 2026-12-27 16:43:56
+ */
+async function loadAlbums() {
+	try {
+		albums.value = await listAlbums();
+	} catch (e) {
+		libError.value = String(e);
+	}
+}
+
+/**
+ * 选中专辑并加载其曲目表。
+ *
+ * @param albumId 专辑 id
+ * @return 无返回值
+ * @author mkc
+ * @date 2026-12-27 16:43:56
+ */
+async function selectAlbum(albumId: number) {
+	selectedAlbumId.value = albumId;
+	await loadLibraryTracks();
+}
+
+/**
+ * 加载当前选中专辑的曲目表（后端全量返回，关键字过滤在前端做）。
+ *
+ * @return 无返回值
+ * @author mkc
+ * @date 2026-12-27 16:43:56
+ */
+async function loadLibraryTracks() {
+	if (selectedAlbumId.value == null) {
+		libraryTracks.value = [];
+		return;
+	}
+	libraryLoading.value = true;
+	try {
+		libraryTracks.value = await listTracks(selectedAlbumId.value);
+		libError.value = '';
+	} catch (e) {
+		libError.value = String(e);
+		libraryTracks.value = [];
+	} finally {
+		libraryLoading.value = false;
+	}
+}
+
+/**
+ * 重试当前专辑全部失败曲目文件：后端逐行重建 queued 任务，前端刷新曲目表与任务队列。
+ *
+ * @return 无返回值
+ * @author mkc
+ * @date 2026-12-27 16:43:56
+ */
+async function retryAlbumFailed() {
+	if (selectedAlbumId.value == null) {
+		return;
+	}
+	try {
+		await retryFailed(selectedAlbumId.value);
+		await loadLibraryTracks();
+		await refresh();
+	} catch (e) {
+		libError.value = String(e);
+	}
+}
+
+/**
+ * 媒体库曲目表关键字过滤：分段名小写包含或页码字符串包含，与后端过滤口径一致。
+ *
+ * @return 当前应渲染的曲目列表
+ * @author mkc
+ * @date 2026-12-27 16:43:56
+ */
+const filteredLibraryTracks = computed(() => {
+	const kw = libKeyword.value.trim().toLowerCase();
+	if (!kw) {
+		return libraryTracks.value;
+	}
+	return libraryTracks.value.filter((t) => t.part.toLowerCase().includes(kw) || String(t.page).includes(kw));
+});
+
+/**
+ * 媒体库文件状态单元格：未建档显示「-」，失败附带原始报错作悬浮提示。
+ *
+ * @param f 该模式的文件状态行；未建档为 null
+ * @return { 色标类, 文案, 悬浮提示 }
+ * @author mkc
+ * @date 2026-12-27 16:43:56
+ */
+function trackFileCell(f: TrackFileView | null): { cls: string; text: string; title: string } {
+	if (!f) {
+		return { cls: 'f-none', text: '-', title: '' };
+	}
+	if (f.state === 'done') {
+		return { cls: 'f-done', text: '已完成', title: '' };
+	}
+	if (f.state === 'failed') {
+		return { cls: 'f-failed', text: '失败', title: f.error ?? '' };
+	}
+	if (f.state === 'skipped') {
+		return { cls: 'f-skip', text: '已下载', title: f.filePath ?? '' };
+	}
+	return { cls: 'f-pending', text: '等待', title: '' };
 }
 
 async function probe() {
@@ -208,6 +436,7 @@ async function probe() {
 		probedBvid.value = res.id;
 		pages.value = await listPages(res.id);
 		checked.value = new Set(pages.value.map((p) => p.page));
+		await hydrateTracks();
 	} catch (e) {
 		probeError.value = String(e);
 	} finally {
@@ -221,7 +450,16 @@ async function start() {
 	}
 	const dir = `${outRoot.value.replace(/\\+$/, '')}\\${sanitize(albumTitle.value)}`;
 	try {
-		await enqueue(probedBvid.value, albumTitle.value, dir, [...checked.value], pages.value.length > 1, convertMp3.value && !video.value, video.value, video.value ? videoHeight.value : null, video.value && danmaku.value);
+		await enqueue(
+			probedBvid.value,
+			albumTitle.value,
+			dir,
+			[...checked.value],
+			video.value ? 'video' : 'audio',
+			convertMp3.value && !video.value,
+			video.value && danmaku.value,
+			video.value ? videoHeight.value : null,
+		);
 		await refresh();
 	} catch (e) {
 		probeError.value = String(e);
@@ -397,84 +635,152 @@ onBeforeUnmount(() => {
 
 <template>
 	<div class="app">
-		<section class="panel import-bar">
-			<div class="import-row">
-				<h2 class="section-title">导入</h2>
-				<input v-model="url" class="grow" placeholder="粘贴 B 站视频链接" @keyup.enter="probe" />
-				<button class="btn-primary" :disabled="probing || !url" @click="probe">{{ probing ? '解析中…' : '解析' }}</button>
+		<section class="panel top-bar">
+			<h2 class="section-title">bilimd</h2>
+			<div class="seg" role="group" aria-label="顶层视图">
+				<button class="seg-btn" :class="{ active: currentView === 'download' }" @click="switchView('download')">下载</button>
+				<button class="seg-btn" :class="{ active: currentView === 'library' }" @click="switchView('library')">媒体库</button>
 			</div>
-			<div class="import-row">
-				<input v-model="outRoot" class="out-dir" placeholder="输出根目录" />
-				<button class="btn-ghost" @click="pickDir">浏览…</button>
-				<label class="mp3" :title="video ? '视频模式产物为 mp4，无需转码' : undefined">
-					<input v-model="convertMp3" type="checkbox" :disabled="video" />
-					<span>转 mp3</span>
-				</label>
-				<select v-if="video" v-model="videoHeight" class="res-select" title="限制视频分辨率上限；登录态不足时自动回退可用最高档">
-					<option :value="null">自动</option>
-					<option :value="1080">1080P</option>
-					<option :value="720">720P</option>
-					<option :value="480">480P</option>
-				</select>
-				<label v-if="video" class="mp3" title="按分P抓取弹幕，存为 XML 放在媒体文件旁">
-					<input v-model="danmaku" type="checkbox" />
-					<span>下载弹幕</span>
-				</label>
-				<div class="seg" role="group" aria-label="下载模式">
-					<button class="seg-btn" :class="{ active: !video }" @click="switchMode(false)">音频</button>
-					<button class="seg-btn" :class="{ active: video }" @click="switchMode(true)">视频</button>
+		</section>
+
+		<template v-if="currentView === 'download'">
+			<section class="panel import-bar">
+				<div class="import-row">
+					<h2 class="section-title">导入</h2>
+					<input v-model="url" class="grow" placeholder="粘贴 B 站视频链接" @keyup.enter="probe" />
+					<button class="btn-primary" :disabled="probing || !url" @click="probe">{{ probing ? '解析中…' : '解析' }}</button>
+				</div>
+				<div class="import-row">
+					<input v-model="outRoot" class="out-dir" placeholder="输出根目录" />
+					<button class="btn-ghost" @click="pickDir">浏览…</button>
+					<label class="mp3" :title="video ? '视频模式产物为 mp4，无需转码' : undefined">
+						<input v-model="convertMp3" type="checkbox" :disabled="video" />
+						<span>转 mp3</span>
+					</label>
+					<select v-if="video" v-model="videoHeight" class="res-select" title="限制视频分辨率上限；登录态不足时自动回退可用最高档">
+						<option :value="null">自动</option>
+						<option :value="1080">1080P</option>
+						<option :value="720">720P</option>
+						<option :value="480">480P</option>
+					</select>
+					<label v-if="video" class="mp3" title="按分P抓取弹幕，存为 XML 放在媒体文件旁">
+						<input v-model="danmaku" type="checkbox" />
+						<span>下载弹幕</span>
+					</label>
+					<div class="seg" role="group" aria-label="下载模式">
+						<button class="seg-btn" :class="{ active: !video }" @click="switchMode(false)">音频</button>
+						<button class="seg-btn" :class="{ active: video }" @click="switchMode(true)">视频</button>
+					</div>
+				</div>
+				<div class="import-row">
+					<span class="ck-label">cookies</span>
+					<span class="ck-path" :title="cookiePath ?? ''">{{ cookiePath ?? '未选择（匿名下载）' }}</span>
+					<button class="btn-ghost" @click="pickCookies">选择…</button>
+					<button class="btn-ghost" :disabled="!cookiePath || loginState === 'checking'" @click="refreshLogin">检查登录</button>
+					<span v-if="loginState === 'checking'" class="login-badge">检测中…</span>
+					<span v-else-if="loginState === 'logged'" class="login-badge ok">已登录: {{ loginUname }}</span>
+					<span v-else-if="loginState === 'anon'" class="login-badge">未登录</span>
+					<span v-else-if="loginState === 'error'" class="login-badge fail">读取失败</span>
+				</div>
+				<p v-if="probeError" class="err">{{ probeError }}</p>
+			</section>
+
+			<section class="panel pages-panel">
+				<div class="pages-head">
+					<label class="select-all">
+						<input type="checkbox" :checked="allChecked" :disabled="pages.length === 0" @change="toggleAll" />
+					</label>
+					<h2 class="section-title">分P<span class="badge">{{ pageKeyword ? filteredPages.length + '/' + pages.length : pages.length }}</span></h2>
+					<input v-model="pageKeyword" class="search" placeholder="搜索分P名 / 页码" :disabled="pages.length === 0" />
+					<button class="btn-primary" :disabled="checked.size === 0 || !probedBvid" @click="start">下载 {{ checked.size }} {{ video ? '个' : '首' }}</button>
+				</div>
+				<ul class="pages">
+					<li v-for="p in filteredPages" :key="p.page">
+						<label :class="pageStatus.get(p.page)?.cls">
+							<input type="checkbox" :checked="checked.has(p.page)" @change="toggle(p.page)" />
+							<span class="no">{{ p.page }}</span>
+							<span class="part">{{ p.part }}</span>
+							<span class="pstat">{{ pageStatus.get(p.page)?.text ?? '' }}</span>
+						</label>
+					</li>
+					<li v-if="pages.length > 0 && filteredPages.length === 0" class="empty">无匹配分P</li>
+				</ul>
+			</section>
+
+			<section class="panel queue-panel">
+				<h2 class="section-title">任务队列<span class="badge">{{ tasks.length }}</span></h2>
+				<ul class="tasks">
+					<li v-for="t in tasks" :key="t.id" :class="{ dim: t.state !== 'pending' && t.state !== 'downloading' }">
+						<span class="state" :data-state="t.state">{{ stateText[t.state] }}</span>
+						<span class="kind-tag">{{ t.kind === 'video' ? '视频' : '音频' }}</span>
+						<span class="name" :title="t.albumTitle">{{ t.albumTitle }} · P{{ t.pages[0] }}</span>
+						<span class="bar"><i :style="{ width: Math.min(t.percent, 100) + '%' }" /></span>
+						<span class="speed">{{ queueCellText(t) }}</span>
+						<button v-if="t.state === 'pending' || t.state === 'downloading'" class="btn-danger-text" @click="cancelTask(t.id).then(refresh)">
+							取消
+						</button>
+						<span v-if="t.error" class="err" :title="t.error">{{ t.error }}</span>
+					</li>
+					<li v-if="tasks.length === 0" class="empty">暂无任务</li>
+				</ul>
+			</section>
+		</template>
+
+		<section v-else class="panel library-panel">
+			<div class="lib-head">
+				<h2 class="section-title">专辑<span class="badge">{{ albums.length }}</span></h2>
+				<button class="btn-ghost" @click="loadAlbums">刷新</button>
+				<p v-if="libError" class="err">{{ libError }}</p>
+			</div>
+			<div class="lib-body">
+				<ul class="albums">
+					<li v-for="a in albums" :key="a.id">
+						<button class="album-btn" :class="{ active: a.id === selectedAlbumId }" @click="selectAlbum(a.id)">
+							<span class="album-title" :title="a.bvid">{{ a.title }}</span>
+							<span class="album-count">音 {{ a.audioDone }}/{{ a.audioTotal }} · 视 {{ a.videoDone }}/{{ a.videoTotal }}</span>
+						</button>
+					</li>
+					<li v-if="albums.length === 0" class="empty">暂无专辑，先去下载一单</li>
+				</ul>
+				<div class="lib-tracks">
+					<div class="lib-filter">
+						<input v-model="libKeyword" class="search" placeholder="搜索曲名 / 页码" :disabled="libraryTracks.length === 0" />
+						<span v-if="libraryLoading" class="login-badge">加载中…</span>
+					</div>
+					<table class="tracks-table">
+						<thead>
+							<tr>
+								<th class="c-page">页码</th>
+								<th>曲名</th>
+								<th class="c-state">音频态</th>
+								<th class="c-state">视频态</th>
+								<th class="c-res">档位</th>
+								<th class="c-act"></th>
+							</tr>
+						</thead>
+						<tbody>
+							<tr v-for="t in filteredLibraryTracks" :key="t.id">
+								<td class="c-page">{{ t.page }}</td>
+								<td class="c-part" :title="t.part">{{ t.part }}</td>
+								<td><span :class="trackFileCell(t.audio).cls" :title="trackFileCell(t.audio).title">{{ trackFileCell(t.audio).text }}</span></td>
+								<td><span :class="trackFileCell(t.video).cls" :title="trackFileCell(t.video).title">{{ trackFileCell(t.video).text }}</span></td>
+								<td class="c-res">{{ t.video?.height != null ? t.video.height + 'P' : '-' }}</td>
+								<td class="c-act">
+									<button v-if="t.audio?.state === 'failed' || t.video?.state === 'failed'" class="btn-danger-text" @click="retryAlbumFailed">
+										重试
+									</button>
+								</td>
+							</tr>
+							<tr v-if="selectedAlbumId == null || (libraryTracks.length > 0 && filteredLibraryTracks.length === 0)">
+								<td colspan="6" class="empty">{{ selectedAlbumId == null ? '选择左侧专辑查看曲目' : '无匹配曲目' }}</td>
+							</tr>
+							<tr v-if="selectedAlbumId != null && !libraryLoading && libraryTracks.length === 0">
+								<td colspan="6" class="empty">该专辑暂无曲目</td>
+							</tr>
+						</tbody>
+					</table>
 				</div>
 			</div>
-			<div class="import-row">
-				<span class="ck-label">cookies</span>
-				<span class="ck-path" :title="cookiePath ?? ''">{{ cookiePath ?? '未选择（匿名下载）' }}</span>
-				<button class="btn-ghost" @click="pickCookies">选择…</button>
-				<button class="btn-ghost" :disabled="!cookiePath || loginState === 'checking'" @click="refreshLogin">检查登录</button>
-				<span v-if="loginState === 'checking'" class="login-badge">检测中…</span>
-				<span v-else-if="loginState === 'logged'" class="login-badge ok">已登录: {{ loginUname }}</span>
-				<span v-else-if="loginState === 'anon'" class="login-badge">未登录</span>
-				<span v-else-if="loginState === 'error'" class="login-badge fail">读取失败</span>
-			</div>
-			<p v-if="probeError" class="err">{{ probeError }}</p>
-		</section>
-
-		<section class="panel pages-panel">
-			<div class="pages-head">
-				<label class="select-all">
-					<input type="checkbox" :checked="allChecked" :disabled="pages.length === 0" @change="toggleAll" />
-				</label>
-				<h2 class="section-title">分P<span class="badge">{{ pageKeyword ? filteredPages.length + '/' + pages.length : pages.length }}</span></h2>
-				<input v-model="pageKeyword" class="search" placeholder="搜索分P名 / 页码" :disabled="pages.length === 0" />
-				<button class="btn-primary" :disabled="checked.size === 0 || !probedBvid" @click="start">下载 {{ checked.size }} {{ video ? '个' : '首' }}</button>
-			</div>
-			<ul class="pages">
-				<li v-for="p in filteredPages" :key="p.page">
-					<label :class="pageStatus.get(p.page)?.cls">
-						<input type="checkbox" :checked="checked.has(p.page)" @change="toggle(p.page)" />
-						<span class="no">{{ p.page }}</span>
-						<span class="part">{{ p.part }}</span>
-						<span class="pstat">{{ pageStatus.get(p.page)?.text ?? '' }}</span>
-					</label>
-				</li>
-				<li v-if="pages.length > 0 && filteredPages.length === 0" class="empty">无匹配分P</li>
-			</ul>
-		</section>
-
-		<section class="panel queue-panel">
-			<h2 class="section-title">任务队列<span class="badge">{{ tasks.length }}</span></h2>
-			<ul class="tasks">
-				<li v-for="t in tasks" :key="t.id">
-					<span class="state" :data-state="t.state">{{ t.state }}</span>
-					<span class="name">{{ t.albumTitle }}（{{ t.pages.length }} 页）</span>
-					<span class="bar"><i :style="{ width: Math.min(t.percent, 100) + '%' }" /></span>
-					<span class="speed">{{ queueCellText(t) }}</span>
-					<button v-if="t.state === 'pending' || t.state === 'downloading'" class="btn-danger-text" @click="cancelTask(t.id).then(refresh)">
-						取消
-					</button>
-					<span v-if="t.error" class="err">{{ t.error }}</span>
-				</li>
-				<li v-if="tasks.length === 0" class="empty">暂无任务</li>
-			</ul>
 		</section>
 	</div>
 </template>
@@ -623,6 +929,15 @@ input[type='checkbox'] {
 	outline: none;
 	border-color: var(--primary);
 	box-shadow: 0 0 0 2px rgb(39 189 81 / 18%);
+}
+
+/* 上：顶层视图切换条 */
+.top-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 8px 12px;
 }
 
 /* 上：导入条 */
@@ -802,6 +1117,9 @@ input[type='checkbox'] {
 .pages li label.st-skip {
 	background: rgba(122, 130, 140, 0.07);
 }
+.pages li label.st-cancel {
+	background: rgba(122, 130, 140, 0.05);
+}
 .pages li label.st-downloading .pstat {
 	color: var(--primary-hover);
 }
@@ -893,5 +1211,146 @@ input[type='checkbox'] {
 .empty {
 	color: var(--muted);
 	padding: 8px 6px;
+}
+/* 历史任务行淡化：仅活动行保持全亮 */
+.tasks li.dim {
+	opacity: 0.55;
+}
+.kind-tag {
+	flex: 0 0 auto;
+	font-size: 10px;
+	line-height: 15px;
+	padding: 0 6px;
+	border-radius: 8px;
+	border: 1px solid var(--border);
+	background: var(--bg);
+	color: var(--muted);
+	white-space: nowrap;
+}
+
+/* 媒体库：左列专辑 + 右列曲目表 */
+.library-panel {
+	flex: 1;
+	min-height: 0;
+	display: flex;
+	flex-direction: column;
+}
+.lib-head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-bottom: 6px;
+}
+.lib-head .err {
+	margin: 0;
+}
+.lib-body {
+	flex: 1;
+	min-height: 0;
+	display: flex;
+	gap: 10px;
+}
+.albums {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	flex: 0 0 230px;
+	overflow: auto;
+	border-right: 1px solid var(--bg);
+	padding-right: 8px;
+}
+.album-btn {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 2px;
+	width: 100%;
+	border: 1px solid transparent;
+	border-radius: 6px;
+	background: transparent;
+	padding: 6px 8px;
+	text-align: left;
+}
+.album-btn:hover {
+	background: var(--bg);
+}
+.album-btn.active {
+	border-color: var(--primary);
+	background: rgb(39 189 81 / 6%);
+}
+.album-title {
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--text);
+}
+.album-count {
+	font-size: 11px;
+	color: var(--muted);
+	font-variant-numeric: tabular-nums;
+}
+.lib-tracks {
+	flex: 1;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	overflow: auto;
+}
+.lib-filter {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-bottom: 6px;
+}
+.lib-filter .search {
+	width: 220px;
+}
+.tracks-table {
+	border-collapse: collapse;
+	width: 100%;
+	table-layout: fixed;
+}
+.tracks-table th,
+.tracks-table td {
+	text-align: left;
+	padding: 4px 8px;
+	border-bottom: 1px solid var(--bg);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.tracks-table th {
+	font-weight: 600;
+	color: var(--muted);
+	font-size: 11px;
+}
+.tracks-table .c-page {
+	width: 4em;
+}
+.tracks-table .c-state {
+	width: 6em;
+}
+.tracks-table .c-res {
+	width: 4.5em;
+}
+.tracks-table .c-act {
+	width: 4.5em;
+}
+.tracks-table .c-part {
+	width: auto;
+}
+.f-done {
+	color: var(--primary);
+}
+.f-failed {
+	color: var(--danger);
+}
+.f-skip {
+	color: var(--primary);
+}
+.f-pending,
+.f-none {
+	color: var(--muted);
 }
 </style>

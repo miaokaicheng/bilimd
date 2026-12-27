@@ -576,4 +576,60 @@ mod tests {
         assert_eq!(opts.height, None);
         assert_eq!(opts.cookies, None);
     }
+
+    /// 薄胶水冒烟：按 retry_opts 口径重建选项并 insert_task 落库后，
+    /// list_tasks 快照能读回该 queued 行（重试链路的建表/写库/读回三段贯通）。
+    ///
+    /// @author mkc
+    /// @date 2026-12-27 16:43:56
+    #[test]
+    fn retry_equivalent_inserts_show_as_queued_tasks() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let path = std::env::temp_dir().join(format!("bilimd-cmd-retry-{}.db", nanos));
+        let store = Store::open(&path).unwrap();
+        let album_id = store
+            .upsert_album("BV1Rq", "重放", std::path::Path::new("D:/rq"), 1)
+            .unwrap();
+        store
+            .upsert_tracks(
+                album_id,
+                &[PageMeta { page: 3, part: "P3".into(), cid: 33, duration: 8.0 }],
+            )
+            .unwrap();
+        store
+            .set_track_file(
+                store.list_tracks(album_id).unwrap()[0].0.id,
+                Kind::Video,
+                FileState::Failed,
+                None,
+                Some("产物文件缺失"),
+                Some(480),
+            )
+            .unwrap();
+        let album = store.album_by_id(album_id).unwrap().unwrap();
+        let failed = store.failed_track_files(album_id).unwrap();
+        assert_eq!(failed.len(), 1);
+        let (track, file) = &failed[0];
+        let opts = retry_opts(&album, Some("D:/cookies.txt".into()), file);
+        let task_id = store.insert_task(track.id, file.kind, &opts).unwrap();
+
+        let rows = store.list_tasks(200).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.id, task_id);
+        assert_eq!(row.state, crate::store::TaskState::Queued);
+        assert_eq!(row.kind, Kind::Video);
+        assert_eq!(row.track_id, track.id);
+        assert_eq!(row.opts.out_dir, "D:/rq");
+        assert_eq!(row.opts.album_title, "重放");
+        assert_eq!(row.opts.height, Some(480));
+        assert_eq!(row.opts.cookies.as_deref(), Some("D:/cookies.txt"));
+        drop(store);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("db-wal")).ok();
+        std::fs::remove_file(path.with_extension("db-shm")).ok();
+    }
 }

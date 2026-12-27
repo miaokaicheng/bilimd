@@ -1403,4 +1403,57 @@ mod tests {
         drop(store);
         cleanup_db(&path);
     }
+
+    /// failed_track_files 取数口径：同页音/视频两行 failed 各成一对（页码+模式排序），
+    /// done 行与别专辑行不混入；视频行的 height 随文件行带出，供重试档位沿用。
+    ///
+    /// @author mkc
+    /// @date 2026-12-27 16:43:56
+    #[test]
+    fn failed_track_files_returns_pairs_sorted() {
+        let path = tmp_db("failed-pairs");
+        let store = Store::open(&path).unwrap();
+        let album_id = store.upsert_album("BV1Fp", "失败取样", Path::new("D:/fp"), 2).unwrap();
+        let other_id = store.upsert_album("BV1Ot", "别专辑", Path::new("D:/ot"), 1).unwrap();
+        let pages = [
+            PageMeta { page: 1, part: "P1".into(), cid: 11, duration: 10.0 },
+            PageMeta { page: 2, part: "P2".into(), cid: 22, duration: 20.0 },
+        ];
+        store.upsert_tracks(album_id, &pages).unwrap();
+        store
+            .upsert_tracks(other_id, &[PageMeta { page: 1, part: "X".into(), cid: 33, duration: 5.0 }])
+            .unwrap();
+        let tracks = store.list_tracks(album_id).unwrap();
+        // 页1：音频 failed（无档位）+ 视频 failed（带 720 档）
+        store
+            .set_track_file(tracks[0].0.id, Kind::Audio, FileState::Failed, None, Some("网络中断"), None)
+            .unwrap();
+        store
+            .set_track_file(tracks[0].0.id, Kind::Video, FileState::Failed, None, Some(" ffmpeg 退出"), Some(720))
+            .unwrap();
+        // 页2：done 与无行都不该出现；别专辑的 failed 也不该混入
+        store.ensure_track_file(tracks[1].0.id, Kind::Audio).unwrap();
+        store
+            .set_track_file(tracks[1].0.id, Kind::Audio, FileState::Done, Some(Path::new("D:/fp/002.m4a")), None, None)
+            .unwrap();
+        let other_track = store.list_tracks(other_id).unwrap()[0].0.id;
+        store
+            .set_track_file(other_track, Kind::Audio, FileState::Failed, None, Some("别专辑"), None)
+            .unwrap();
+
+        let failed = store.failed_track_files(album_id).unwrap();
+        assert_eq!(failed.len(), 2, "failed = {failed:?}");
+        let (t1, f1) = &failed[0];
+        let (t2, f2) = &failed[1];
+        assert_eq!((t1.page, f1.kind, t2.page, f2.kind), (1, Kind::Audio, 1, Kind::Video));
+        assert_eq!(t1.id, tracks[0].0.id);
+        assert_eq!(t1.part, "P1");
+        assert_eq!(f1.error.as_deref(), Some("网络中断"));
+        assert_eq!(f1.height, None);
+        assert_eq!(f2.error.as_deref(), Some(" ffmpeg 退出"));
+        assert_eq!(f2.height, Some(720));
+        assert_eq!(store.failed_track_files(other_id).unwrap().len(), 1);
+        drop(store);
+        cleanup_db(&path);
+    }
 }
