@@ -174,6 +174,23 @@ impl Queue {
         self.tasks.lock().unwrap().iter().find(|t| t.id == id).cloned().expect("task not found")
     }
 
+    /// 条件迁移 Pending → Downloading：单次持锁内检查并改状态，取消无法插入中间态。
+    ///
+    /// @param id 任务号
+    /// @return 迁移成功返回任务克隆；非 Pending（已取消/已跳过）返回 None
+    /// @author mkc
+    /// @date 2026-12-27 11:25:25
+    pub fn try_begin(&self, id: i64) -> Option<Task> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let t = tasks.iter_mut().find(|t| t.id == id)?;
+        if t.state != TaskState::Pending {
+            return None;
+        }
+        t.state = TaskState::Downloading;
+        t.error = None;
+        Some(t.clone())
+    }
+
     /// 取消任务：排队中直接置 Failed(取消)；执行中通过标志位杀子进程。
     ///
     /// @param id 任务号
@@ -233,17 +250,22 @@ impl Queue {
 /// @param rx 入队 id 通道接收端，所有权随协程移入
 /// @author mkc
 /// @date 2026-12-27 11:21:05
+/// @update mkc
+/// @updateDate 2026-12-27 11:25:25
 pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::UnboundedReceiver<i64>) {
     tauri::async_runtime::spawn(async move {
         while let Some(id) = rx.recv().await {
-            if q.get(id).state != TaskState::Pending {
-                continue; // 排队中已被取消
-            }
-            let task = q.get(id);
-            q.set_state(id, TaskState::Downloading, None);
-            emit_state(&app, id, TaskState::Downloading, None);
+            // 取消标志先于状态迁移注册：cancel 看到 Downloading 时必然已能拿到标志位
             let cancel = Arc::new(AtomicBool::new(false));
             q.cancel_flags.lock().unwrap().insert(id, cancel.clone());
+            let task = match q.try_begin(id) {
+                Some(t) => t,
+                None => {
+                    q.cancel_flags.lock().unwrap().remove(&id);
+                    continue; // 排队中已被取消
+                }
+            };
+            emit_state(&app, id, TaskState::Downloading, None);
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RunnerEvent>();
             let job = DownloadJob {
                 bvid: task.bvid.clone(),
@@ -279,7 +301,10 @@ pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::Unbounde
                     }
                 }
             }
-            handle.await.ok();
+            // 子协程 panic 或被中止时拿不到 Finished，result 会停留在初值 Ok，必须强制置失败
+            if handle.await.is_err() {
+                result = Err("引擎任务异常终止".into());
+            }
             q.cancel_flags.lock().unwrap().remove(&id);
             if result.is_ok() {
                 // 成功后把本次页码补写进内存视图即可；文件行由 yt-dlp 自己追加
@@ -348,5 +373,14 @@ mod tests {
         let t = q.get(ids[0]);
         assert_eq!(t.state, TaskState::Failed);
         assert!(t.error.unwrap().contains("取消"));
+    }
+
+    #[test]
+    fn try_begin_on_failed_task_returns_none() {
+        let q = Queue::new_for_test();
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true);
+        q.cancel(ids[0]);
+        assert!(q.try_begin(ids[0]).is_none());
+        assert_eq!(q.get(ids[0]).state, TaskState::Failed);
     }
 }
