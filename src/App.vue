@@ -75,6 +75,20 @@ function toggle(page: number) {
 	checked.value = s;
 }
 
+/**
+ * 全选开关：已全选则清空，否则勾选全部分P；整体赋新 Set 保持响应式惯例。
+ *
+ * @author mkc
+ * @date 2026-12-27 11:44:32
+ */
+function toggleAll() {
+	if (checked.value.size === pages.value.length) {
+		checked.value = new Set();
+	} else {
+		checked.value = new Set(pages.value.map((p) => p.page));
+	}
+}
+
 onMounted(async () => {
 	const u1 = await onProgress((p) => {
 		const t = tasks.value.find((x) => x.id === p.taskId);
@@ -106,7 +120,12 @@ onBeforeUnmount(() => {
 		</section>
 
 		<section class="panel">
-			<h2>分P（{{ pages.length }}）</h2>
+			<div class="pages-head">
+				<h2>分P（{{ pages.length }}）</h2>
+				<button :disabled="pages.length === 0" @click="toggleAll">
+					{{ checked.size === pages.length ? '取消全选' : '全选' }}
+				</button>
+			</div>
 			<ul class="pages">
 				<li v-for="p in pages" :key="p.page">
 					<label>
@@ -155,6 +174,12 @@ onBeforeUnmount(() => {
 	display: flex;
 	gap: 6px;
 	margin-top: 6px;
+}
+.pages-head {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 8px;
 }
 input[type='text'],
 section input:not([type='checkbox']) {
