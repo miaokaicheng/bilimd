@@ -460,7 +460,7 @@ async fn convert_task_mp3(
 
 /// 把本任务勾选页的弹幕 XML 逐页落到专辑目录（文件名口径见 danmaku::xml_file_name）。
 /// 先 pagelist 建 page→cid 映射（含段名，写文件名用），再按计划逐页抓取。
-/// 页与页之间查取消；写盘中断的半截文件当场删除，已完成页保留（与转码同纪律）。
+/// 页与页之间查取消；本轮新建 XML 在写盘中断或写完后取消时回收，写盘前已存在的产物保留（与转码同纪律）。
 /// 任一步失败整体报错收尾，已下载媒体不动（失败语义与转码同口径）。
 /// 进度事件只重发当前 percent 不伪造数值，状态迁移仍走 emit_state。
 ///
@@ -473,6 +473,8 @@ async fn convert_task_mp3(
 /// @return 全部页抓取写盘成功返回 Ok(())；失败或取消返回 Err（弹幕文案）
 /// @author mkc
 /// @date 2026-12-27 17:52:10
+/// @update mkc
+/// @updateDate 2026-12-27 13:57:08
 async fn fetch_task_danmaku(
     app: &tauri::AppHandle,
     q: &Arc<Queue>,
@@ -500,11 +502,19 @@ async fn fetch_task_danmaku(
         let file = task
             .out_dir
             .join(xml_file_name(page, part_map.get(&page).copied().unwrap_or_default()));
+        // 写盘前已存在的 XML 是早前成功产物，失败/取消时不得回收
+        let pre_existing = file.exists();
+        let cleanup_partial = |f: &Path| {
+            if !pre_existing {
+                std::fs::remove_file(f).ok(); // 本轮新建的半截文件不留，重入队才会重新抓取
+            }
+        };
         if let Err(e) = std::fs::write(&file, xml.as_bytes()) {
-            std::fs::remove_file(&file).ok(); // 半截文件不留，重入队才会重新抓取
+            cleanup_partial(&file);
             return Err(format!("弹幕失败（{page}）：写入文件出错：{e}"));
         }
         if cancel.load(Ordering::SeqCst) {
+            cleanup_partial(&file);
             return Err("已取消（弹幕阶段）".into());
         }
         let percent = q.get(id).percent;
