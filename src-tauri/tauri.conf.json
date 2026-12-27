@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "bilimd-tmp",
+        "title": "bilimd",
         "width": 800,
         "height": 600
       }

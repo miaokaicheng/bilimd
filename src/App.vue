@@ -1,160 +1,204 @@
 <script setup lang="ts">
-import { ref } from "vue";
-import { invoke } from "@tauri-apps/api/core";
+import { onBeforeUnmount, onMounted, ref } from 'vue';
+import {
+	cancelTask,
+	enqueue,
+	formatSpeed,
+	listPages,
+	listTasks,
+	onProgress,
+	onQueueChanged,
+	probeSource,
+	type PageInfo,
+	type ProbeResult,
+	type TaskView,
+} from './api';
 
-const greetMsg = ref("");
-const name = ref("");
+const url = ref('');
+const albumTitle = ref('');
+const outRoot = ref('D:\\Music');
+const probing = ref(false);
+const probeError = ref('');
+const pages = ref<PageInfo[]>([]);
+const checked = ref<Set<number>>(new Set());
+const tasks = ref<TaskView[]>([]);
+let unsubs: (() => void)[] = [];
 
-async function greet() {
-  // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-  greetMsg.value = await invoke("greet", { name: name.value });
+async function refresh() {
+	tasks.value = await listTasks();
 }
+
+async function probe() {
+	probing.value = true;
+	probeError.value = '';
+	pages.value = [];
+	checked.value = new Set();
+	try {
+		const res: ProbeResult = await probeSource(url.value.trim());
+		albumTitle.value = res.title;
+		pages.value = await listPages(res.id);
+		checked.value = new Set(pages.value.map((p) => p.page));
+	} catch (e) {
+		probeError.value = String(e);
+	} finally {
+		probing.value = false;
+	}
+}
+
+async function start() {
+	if (!albumTitle.value || checked.value.size === 0) {
+		return;
+	}
+	const bvid = url.value.match(/BV[0-9A-Za-z]{10}/)?.[0] ?? '';
+	const dir = `${outRoot.value.replace(/\\+$/, '')}\\${sanitize(albumTitle.value)}`;
+	await enqueue(bvid, albumTitle.value, dir, [...checked.value], pages.value.length > 1);
+	await refresh();
+}
+
+function sanitize(name: string): string {
+	return name.replace(/[<>:"/\\|?*]/g, '_');
+}
+
+function toggle(page: number) {
+	const s = new Set(checked.value);
+	if (s.has(page)) {
+		s.delete(page);
+	} else {
+		s.add(page);
+	}
+	checked.value = s;
+}
+
+onMounted(async () => {
+	const u1 = await onProgress((p) => {
+		const t = tasks.value.find((x) => x.id === p.taskId);
+		if (t) {
+			t.percent = p.percent;
+			t.speedBps = p.speedBps;
+		}
+	});
+	const u2 = await onQueueChanged(() => refresh());
+	unsubs = [u1, u2];
+	await refresh();
+});
+
+onBeforeUnmount(() => {
+	unsubs.forEach((f) => f());
+});
 </script>
 
 <template>
-  <main class="container">
-    <h1>Welcome to Tauri + Vue</h1>
+	<div class="layout">
+		<section class="panel">
+			<h2>导入</h2>
+			<input v-model="url" placeholder="粘贴 B 站视频链接" />
+			<div class="row">
+				<input v-model="outRoot" placeholder="输出根目录" />
+				<button :disabled="probing || !url" @click="probe">{{ probing ? '解析中…' : '解析' }}</button>
+			</div>
+			<p v-if="probeError" class="err">{{ probeError }}</p>
+		</section>
 
-    <div class="row">
-      <a href="https://vite.dev" target="_blank">
-        <img src="/vite.svg" class="logo vite" alt="Vite logo" />
-      </a>
-      <a href="https://tauri.app" target="_blank">
-        <img src="/tauri.svg" class="logo tauri" alt="Tauri logo" />
-      </a>
-      <a href="https://vuejs.org/" target="_blank">
-        <img src="./assets/vue.svg" class="logo vue" alt="Vue logo" />
-      </a>
-    </div>
-    <p>Click on the Tauri, Vite, and Vue logos to learn more.</p>
+		<section class="panel">
+			<h2>分P（{{ pages.length }}）</h2>
+			<ul class="pages">
+				<li v-for="p in pages" :key="p.page">
+					<label>
+						<input type="checkbox" :checked="checked.has(p.page)" @change="toggle(p.page)" />
+						<span class="no">{{ p.page }}</span>
+						<span class="part">{{ p.part }}</span>
+					</label>
+				</li>
+			</ul>
+			<button :disabled="checked.size === 0" @click="start">下载 {{ checked.size }} 首</button>
+		</section>
 
-    <form class="row" @submit.prevent="greet">
-      <input id="greet-input" v-model="name" placeholder="Enter a name..." />
-      <button type="submit">Greet</button>
-    </form>
-    <p>{{ greetMsg }}</p>
-  </main>
+		<section class="panel">
+			<h2>任务队列</h2>
+			<ul class="tasks">
+				<li v-for="t in tasks" :key="t.id">
+					<span class="state">{{ t.state }}</span>
+					<span class="name">{{ t.albumTitle }}（{{ t.pages.length }} 页）</span>
+					<span class="bar"><i :style="{ width: Math.min(t.percent, 100) + '%' }" /></span>
+					<span class="speed">{{ t.state === 'downloading' ? formatSpeed(t.speedBps) : '' }}</span>
+					<button v-if="t.state === 'pending' || t.state === 'downloading'" @click="cancelTask(t.id).then(refresh)">
+						取消
+					</button>
+					<span v-if="t.error" class="err">{{ t.error }}</span>
+				</li>
+			</ul>
+		</section>
+	</div>
 </template>
 
 <style scoped>
-.logo.vite:hover {
-  filter: drop-shadow(0 0 2em #747bff);
+.layout {
+	display: grid;
+	grid-template-columns: 1.1fr 1.2fr 1.2fr;
+	gap: 12px;
+	padding: 12px;
+	font-size: 13px;
 }
-
-.logo.vue:hover {
-  filter: drop-shadow(0 0 2em #249b73);
+.panel {
+	border: 1px solid #ddd;
+	border-radius: 8px;
+	padding: 10px;
+	min-height: 70vh;
 }
-
-</style>
-<style>
-:root {
-  font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 400;
-
-  color: #0f0f0f;
-  background-color: #f6f6f6;
-
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  -webkit-text-size-adjust: 100%;
-}
-
-.container {
-  margin: 0;
-  padding-top: 10vh;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  text-align: center;
-}
-
-.logo {
-  height: 6em;
-  padding: 1.5em;
-  will-change: filter;
-  transition: 0.75s;
-}
-
-.logo.tauri:hover {
-  filter: drop-shadow(0 0 2em #24c8db);
-}
-
 .row {
-  display: flex;
-  justify-content: center;
+	display: flex;
+	gap: 6px;
+	margin-top: 6px;
 }
-
-a {
-  font-weight: 500;
-  color: #646cff;
-  text-decoration: inherit;
+input[type='text'],
+section input:not([type='checkbox']) {
+	width: 100%;
+	box-sizing: border-box;
 }
-
-a:hover {
-  color: #535bf2;
+.pages,
+.tasks {
+	list-style: none;
+	margin: 8px 0;
+	padding: 0;
+	max-height: 55vh;
+	overflow: auto;
 }
-
-h1 {
-  text-align: center;
+.pages li,
+.tasks li {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 3px 0;
 }
-
-input,
+.no {
+	width: 3em;
+	color: #888;
+}
+.part {
+	flex: 1;
+}
+.bar {
+	flex: 1;
+	height: 6px;
+	background: #eee;
+	border-radius: 3px;
+	overflow: hidden;
+}
+.bar i {
+	display: block;
+	height: 100%;
+	background: #27bd51;
+}
+.state {
+	width: 6em;
+	text-transform: uppercase;
+	font-size: 11px;
+	color: #666;
+}
+.err {
+	color: #d33;
+}
 button {
-  border-radius: 8px;
-  border: 1px solid transparent;
-  padding: 0.6em 1.2em;
-  font-size: 1em;
-  font-weight: 500;
-  font-family: inherit;
-  color: #0f0f0f;
-  background-color: #ffffff;
-  transition: border-color 0.25s;
-  box-shadow: 0 2px 2px rgba(0, 0, 0, 0.2);
+	cursor: pointer;
 }
-
-button {
-  cursor: pointer;
-}
-
-button:hover {
-  border-color: #396cd8;
-}
-button:active {
-  border-color: #396cd8;
-  background-color: #e8e8e8;
-}
-
-input,
-button {
-  outline: none;
-}
-
-#greet-input {
-  margin-right: 5px;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    color: #f6f6f6;
-    background-color: #2f2f2f;
-  }
-
-  a:hover {
-    color: #24c8db;
-  }
-
-  input,
-  button {
-    color: #ffffff;
-    background-color: #0f0f0f98;
-  }
-  button:active {
-    background-color: #0f0f0f69;
-  }
-}
-
 </style>

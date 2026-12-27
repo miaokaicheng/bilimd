@@ -1,0 +1,80 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+
+export interface PageInfo {
+	page: number;
+	part: string;
+	duration: number;
+}
+
+export interface ProbeResult {
+	kind: string;
+	id: string;
+	title: string;
+	cover: string;
+	items: { bvid: string; title: string; itemKind: string; pageCount: number }[];
+}
+
+export interface TaskView {
+	id: number;
+	bvid: string;
+	albumTitle: string;
+	pages: number[];
+	outDir: string;
+	multiPart: boolean;
+	state: 'pending' | 'downloading' | 'done' | 'failed' | 'skipped';
+	percent: number;
+	speedBps: number | null;
+	error: string | null;
+}
+
+export interface ProgressPayload {
+	taskId: number;
+	percent: number;
+	speedBps: number | null;
+	etaS: number | null;
+}
+
+export function probeSource(url: string): Promise<ProbeResult> {
+	return invoke<ProbeResult>('probe_source', { url });
+}
+
+export function listPages(bvid: string): Promise<PageInfo[]> {
+	return invoke<PageInfo[]>('list_pages', { bvid });
+}
+
+export function enqueue(
+	bvid: string,
+	albumTitle: string,
+	outDir: string,
+	pages: number[],
+	multiPart: boolean,
+): Promise<{ taskIds: number[] }> {
+	return invoke('enqueue', { bvid, albumTitle, outDir, pages, multiPart });
+}
+
+export function cancelTask(taskId: number): Promise<void> {
+	return invoke('cancel_task', { taskId });
+}
+
+export function listTasks(): Promise<TaskView[]> {
+	return invoke<TaskView[]>('list_tasks');
+}
+
+export function onProgress(cb: (p: ProgressPayload) => void): Promise<() => void> {
+	return listen<ProgressPayload>('task://progress', (e) => cb(e.payload));
+}
+
+export function onQueueChanged(cb: () => void): Promise<() => void> {
+	return listen('queue://changed', () => cb());
+}
+
+export function formatSpeed(bps: number | null): string {
+	if (!bps) {
+		return '-';
+	}
+	if (bps >= 1048576) {
+		return (bps / 1048576).toFixed(2) + ' MiB/s';
+	}
+	return (bps / 1024).toFixed(1) + ' KiB/s';
+}
