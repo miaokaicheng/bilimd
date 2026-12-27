@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::args::{build_yt_dlp_args, DownloadJob};
+use super::post::{find_media_by_prefix, AUDIO_EXTS, VIDEO_EXTS};
 use super::progress::{parse_download_line, parse_phase_line, parse_playlist_item, DownloadProgress, Phase};
 use super::tools::{resolve_tool, tool_missing_hint};
 
@@ -58,7 +59,8 @@ pub enum RunnerEvent {
 }
 
 /// 启动唯一 yt-dlp 子进程并把进度事件推给队列；调用方保证全局只有一个 run 在飞。
-/// 启动前主动清理本专辑目录的 `*.part` 残留，避免同 id 重下互相干扰。
+/// 启动前按页清理本专辑目录的 `*.part` 残留：该页最终产物已存在才删（中断后的陈旧残留），
+/// 否则保留给 yt-dlp 从断点续传；其余页一律不碰。
 /// 取消时先 `taskkill /T /F` 杀整棵进程树：`start_kill` 只杀直接子进程，yt-dlp 派生的 ffmpeg 会存活继续写文件。
 /// 输出按块读取并以 CR 或 LF 切段后 lossy 解码：yt-dlp 的百分比重写段用 `\r` 分隔、
 /// 整块只以 `\n` 收尾，只按 `\n` 读行会把一块更新当成一行导致解析全落空。
@@ -85,6 +87,8 @@ pub enum RunnerEvent {
 /// @updateDate 2026-12-27 13:06:07
 /// @update mkc
 /// @updateDate 2026-12-27 14:37:46
+/// @update mkc
+/// @updateDate 2026-12-27 17:10:21
 pub async fn run(
     task_id: i64,
     job: &DownloadJob,
@@ -92,7 +96,7 @@ pub async fn run(
     cancel: Arc<AtomicBool>,
     tx: UnboundedSender<RunnerEvent>,
 ) {
-    clean_part_files(&job.out_dir);
+    clean_part_files(&job.out_dir, job.pages.first().copied());
     let mut cmd = tokio::process::Command::new(&cfg.program);
     cmd.args(&cfg.prefix_args)
         .args(build_yt_dlp_args(job))
@@ -259,16 +263,113 @@ fn kill_process_tree(pid: Option<u32>) {
     let _ = cmd.status();
 }
 
-/// 删掉专辑目录里所有 `*.part` 残留（同目录任务已全局串行，不存在误删在途文件）。
+/// 按页清理专辑目录里带页前缀的 `*.part` 残留：该页最终产物（音/视频扩展名并集内任一）已落盘，
+/// 说明残留是同页重跑前的陈旧文件，删掉；最终产物不存在则整体保留，让 yt-dlp 从断点续传。
+/// 其余页的 `.part` 无论删留都不触碰。
+/// 保留断点安全的原因：DASH 中间产物文件名内嵌格式 id（如 `001-x.f30077.mp4.part`），
+/// 不同流/不同档位的残留互不覆盖，重跑时同格式从断点继续、换格式直接新建，不会串档。
+/// pages 为空（任务无页码）时整体跳过清理：队列契约恒为单页，空页只出现在异常路径，
+/// 无法定位归属页时宁可不动磁盘。
 ///
 /// @param dir 专辑输出目录；目录不存在时静默跳过
+/// @param page 归属页（任务首页）；None 表示跳过清理
 /// @author mkc
 /// @date 2026-12-27 11:11:40
-fn clean_part_files(dir: &Path) {
+/// @update mkc
+/// @updateDate 2026-12-27 17:10:21
+fn clean_part_files(dir: &Path, page: Option<u32>) {
+    let Some(page) = page else {
+        return;
+    };
+    let exts: Vec<&str> = VIDEO_EXTS.iter().chain(AUDIO_EXTS.iter()).copied().collect();
+    if find_media_by_prefix(dir, page, &exts).is_none() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let prefix = format!("{page:03}-");
     for e in entries.flatten() {
-        if e.path().extension().is_some_and(|x| x == "part") {
-            let _ = std::fs::remove_file(e.path());
+        let path = e.path();
+        let same_page = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.starts_with(&prefix));
+        if same_page && path.extension().is_some_and(|x| x == "part") {
+            let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bilimd-clean-part-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, b"x").unwrap();
+        path
+    }
+
+    /// 该页最终产物（音频扩展名同样命中并集）已存在时：删该页 part，其余页 part 不动。
+    ///
+    /// @author mkc
+    /// @date 2026-12-27 17:10:21
+    #[test]
+    fn final_exists_deletes_own_page_parts_only() {
+        let dir = temp_dir("final");
+        let final_audio = touch(&dir, "001-歌名.m4a");
+        let stale_part = touch(&dir, "001-x.f30077.mp4.part");
+        let other_part = touch(&dir, "002-y.f1.mp4.part");
+        let third_part = touch(&dir, "010-z.m4a.part");
+
+        clean_part_files(&dir, Some(1));
+
+        assert!(final_audio.exists());
+        assert!(!stale_part.exists());
+        assert!(other_part.exists());
+        assert!(third_part.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 该页无最终产物时保留 part 供断点续传；page 为 None 时整体跳过。
+    ///
+    /// @author mkc
+    /// @date 2026-12-27 17:10:21
+    #[test]
+    fn no_final_keeps_parts() {
+        let dir = temp_dir("resume");
+        let part = touch(&dir, "001-x.f30077.mp4.part");
+        let other = touch(&dir, "002-y.mp4.part");
+
+        clean_part_files(&dir, Some(1));
+        assert!(part.exists());
+        assert!(other.exists());
+
+        clean_part_files(&dir, None);
+        assert!(part.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 无 part 时删与不删两条路径都是 no-op；目录不存在同样静默返回。
+    ///
+    /// @author mkc
+    /// @date 2026-12-27 17:10:21
+    #[test]
+    fn no_parts_is_noop() {
+        let dir = temp_dir("empty");
+        let final_media = touch(&dir, "001-a.mp4");
+        clean_part_files(&dir, Some(1));
+        assert!(final_media.exists());
+
+        let missing = dir.join("no-such");
+        clean_part_files(&missing, Some(1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
