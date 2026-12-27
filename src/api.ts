@@ -25,6 +25,9 @@ export interface LoginStatus {
 	uname: string | null;
 }
 
+/** 下载阶段：视频（DASH）模式分视频轨/音频轨/合并三阶段，音频模式与后置步骤为 null */
+export type DownloadPhase = 'video' | 'audio' | 'merge';
+
 export interface TaskView {
 	id: number;
 	bvid: string;
@@ -42,6 +45,8 @@ export interface TaskView {
 	state: 'pending' | 'downloading' | 'done' | 'failed' | 'skipped';
 	percent: number;
 	speedBps: number | null;
+	/** 当前下载阶段；音频模式与后置步骤为 null */
+	phase: DownloadPhase | null;
 	error: string | null;
 }
 
@@ -56,6 +61,7 @@ export interface ProgressPayload {
 	speedBps: number | null;
 	etaS: number | null;
 	page: number | null;
+	phase: DownloadPhase | null;
 }
 
 export function probeSource(url: string): Promise<ProbeResult> {

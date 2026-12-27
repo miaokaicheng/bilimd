@@ -39,6 +39,8 @@ pub enum TaskState {
 /// @updateDate 2026-12-27 17:49:40
 /// @update mkc
 /// @updateDate 2026-12-27 14:06:58
+/// @update mkc
+/// @updateDate 2026-12-27 14:37:46
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
@@ -62,17 +64,22 @@ pub struct Task {
     pub state: TaskState,
     pub percent: f64,
     pub speed_bps: Option<f64>,
+    /// 当前下载阶段（video/audio/merge 小写串）；音频模式与后置步骤为 None
+    pub phase: Option<String>,
     pub error: Option<String>,
 }
 
 /// `task://progress` 事件载荷。
 /// `page` 为当前进度所属分P页码：由事件流中的条目序号映射而来，后端不落地页级状态，
 /// 前端据 progress/state 事件自行推导每页显示；终态仍以 `task://state` 为准。
+/// `phase` 为当前下载阶段（video/audio/merge），音频模式恒为 None。
 ///
 /// @author mkc
 /// @date 2026-12-27 11:21:05
 /// @update mkc
 /// @updateDate 2026-12-27 12:36:35
+/// @update mkc
+/// @updateDate 2026-12-27 14:37:46
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProgressEvent {
@@ -81,6 +88,7 @@ struct ProgressEvent {
     speed_bps: Option<f64>,
     eta_s: Option<u64>,
     page: Option<u32>,
+    phase: Option<String>,
 }
 
 /// `task://state` 事件载荷。
@@ -171,6 +179,8 @@ impl Queue {
     /// @updateDate 2026-12-27 17:50:12
     /// @update mkc
     /// @updateDate 2026-12-27 14:06:58
+    /// @update mkc
+    /// @updateDate 2026-12-27 14:37:46
     pub fn enqueue(
         &self,
         bvid: &str,
@@ -209,6 +219,7 @@ impl Queue {
             state: if all_skipped { TaskState::Skipped } else { TaskState::Pending },
             percent: if all_skipped { 100.0 } else { 0.0 },
             speed_bps: None,
+            phase: None,
             error: None,
         };
         self.tasks.lock().unwrap().push(task);
@@ -278,18 +289,21 @@ impl Queue {
         }
     }
 
-    /// 更新任务状态与错误信息（worker 内部迁移用）。
+    /// 更新任务状态与错误信息（worker 内部迁移用）；终态一并清掉阶段标签。
     ///
     /// @param id 任务号
     /// @param state 目标状态
     /// @param error 失败原因；非 Failed 传 None
     /// @author mkc
     /// @date 2026-12-27 11:21:05
+    /// @update mkc
+    /// @updateDate 2026-12-27 14:37:46
     fn set_state(&self, id: i64, state: TaskState, error: Option<String>) {
         let mut tasks = self.tasks.lock().unwrap();
         if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
             t.state = state;
             t.error = error;
+            t.phase = None;
         }
     }
 
@@ -298,13 +312,29 @@ impl Queue {
     /// @param id 任务号
     /// @param percent 百分比 0-100
     /// @param speed 瞬时速率（字节/秒），未知传 None
+    /// @param phase 当前下载阶段小写串（video/audio/merge），未知或非双轨传 None
     /// @author mkc
     /// @date 2026-12-27 11:21:05
-    fn set_progress(&self, id: i64, percent: f64, speed: Option<f64>) {
+    /// @update mkc
+    /// @updateDate 2026-12-27 14:37:46
+    fn set_progress(&self, id: i64, percent: f64, speed: Option<f64>, phase: Option<&'static str>) {
         let mut tasks = self.tasks.lock().unwrap();
         if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
             t.percent = percent;
             t.speed_bps = speed;
+            t.phase = phase.map(str::to_string);
+        }
+    }
+
+    /// 清掉任务阶段标签：下载结束后进入转码/弹幕/探测等后置步骤，不再是 yt-dlp 的轨道阶段。
+    ///
+    /// @param id 任务号
+    /// @author mkc
+    /// @date 2026-12-27 14:37:46
+    fn clear_phase(&self, id: i64) {
+        let mut tasks = self.tasks.lock().unwrap();
+        if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+            t.phase = None;
         }
     }
 
@@ -342,6 +372,8 @@ impl Queue {
 /// @updateDate 2026-12-27 17:51:26
 /// @update mkc
 /// @updateDate 2026-12-27 14:06:58
+/// @update mkc
+/// @updateDate 2026-12-27 14:37:46
 pub fn spawn_worker(
     app: tauri::AppHandle,
     q: Arc<Queue>,
@@ -387,8 +419,8 @@ pub fn spawn_worker(
             let mut result = Ok(());
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
-                    RunnerEvent::Progress { progress, item, .. } => {
-                        q.set_progress(id, progress.percent, progress.speed_bps);
+                    RunnerEvent::Progress { progress, item, phase, .. } => {
+                        q.set_progress(id, progress.percent, progress.speed_bps, phase.map(|p| p.as_str()));
                         // 条目序号 1 起，越界（选择器为 * 等非常规展开）时不映射页码
                         let page = item
                             .filter(|(n, _)| *n >= 1)
@@ -401,6 +433,7 @@ pub fn spawn_worker(
                                 speed_bps: progress.speed_bps,
                                 eta_s: progress.eta_s,
                                 page,
+                                phase: phase.map(|p| p.as_str().to_string()),
                             },
                         );
                     }
@@ -417,6 +450,7 @@ pub fn spawn_worker(
             // 后置步骤与下载共用同一 worker 循环（单进程不变量）：yt-dlp 退出后串行执行。
             // 转码（音频）与弹幕（视频）互斥：commands 层已保证视频模式不转码。
             // 取消标志位延后到后置步骤结束再摘除，后置阶段的 cancel 仍能经标志位生效。
+            q.clear_phase(id);
             if result.is_ok() && task.convert_mp3 {
                 result = convert_task_mp3(&app, &q, id, &task, &cancel).await;
             } else if result.is_ok() && task.video && task.danmaku {
@@ -468,6 +502,8 @@ pub fn spawn_worker(
 /// @date 2026-12-27 11:53:10
 /// @update mkc
 /// @updateDate 2026-12-27 12:00:31
+/// @update mkc
+/// @updateDate 2026-12-27 14:37:46
 async fn convert_task_mp3(
     app: &tauri::AppHandle,
     q: &Arc<Queue>,
@@ -500,7 +536,7 @@ async fn convert_task_mp3(
         let percent = q.get(id).percent;
         let _ = app.emit(
             "task://progress",
-            ProgressEvent { task_id: id, percent, speed_bps: None, eta_s: None, page: None },
+            ProgressEvent { task_id: id, percent, speed_bps: None, eta_s: None, page: None, phase: None },
         );
     }
     Ok(())
@@ -523,6 +559,8 @@ async fn convert_task_mp3(
 /// @date 2026-12-27 17:52:10
 /// @update mkc
 /// @updateDate 2026-12-27 13:57:08
+/// @update mkc
+/// @updateDate 2026-12-27 14:37:46
 async fn fetch_task_danmaku(
     app: &tauri::AppHandle,
     q: &Arc<Queue>,
@@ -568,7 +606,7 @@ async fn fetch_task_danmaku(
         let percent = q.get(id).percent;
         let _ = app.emit(
             "task://progress",
-            ProgressEvent { task_id: id, percent, speed_bps: None, eta_s: None, page: None },
+            ProgressEvent { task_id: id, percent, speed_bps: None, eta_s: None, page: None, phase: None },
         );
     }
     Ok(())
@@ -740,5 +778,41 @@ mod tests {
         let t = q.get(ids[0]);
         assert_eq!(t.state, TaskState::Pending);
         assert_eq!(t.percent, 0.0);
+    }
+
+    #[test]
+    fn task_serializes_phase_null_by_default() {
+        let q = Queue::new_for_test();
+        let ids = q.enqueue(
+            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
+            &Default::default(), true, false, true, None, None, false,
+        );
+        let json = serde_json::to_value(q.get(ids[0])).unwrap();
+        assert_eq!(json["phase"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn set_progress_writes_phase_and_terminal_state_clears_it() {
+        let q = Queue::new_for_test();
+        let ids = q.enqueue(
+            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
+            &Default::default(), true, false, true, None, None, false,
+        );
+        q.set_progress(ids[0], 62.0, None, Some("audio"));
+        assert_eq!(q.get(ids[0]).phase.as_deref(), Some("audio"));
+        q.set_state(ids[0], TaskState::Done, None);
+        assert_eq!(q.get(ids[0]).phase, None);
+    }
+
+    #[test]
+    fn clear_phase_resets_to_none() {
+        let q = Queue::new_for_test();
+        let ids = q.enqueue(
+            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
+            &Default::default(), true, false, true, None, None, false,
+        );
+        q.set_progress(ids[0], 100.0, None, Some("merge"));
+        q.clear_phase(ids[0]);
+        assert_eq!(q.get(ids[0]).phase, None);
     }
 }

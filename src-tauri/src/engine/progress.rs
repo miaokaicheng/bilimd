@@ -2,9 +2,40 @@
 //!
 //! @author mkc
 //! @date 2026-12-27 11:04:06
+//! @update mkc
+//! @updateDate 2026-12-27 14:37:16
 
 use regex::Regex;
+use serde::Serialize;
 use std::sync::OnceLock;
+
+/// 下载阶段：视频（DASH）模式先视频轨、再音频轨、最后合并，进度条会 0→100 走两遍，
+/// 需要阶段标签区分；音频模式单流下载无阶段划分。
+///
+/// @author mkc
+/// @date 2026-12-27 14:37:16
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    Video,
+    Audio,
+    Merge,
+}
+
+impl Phase {
+    /// 与 serde 序列化一致的小写标识串，供事件载荷直接携带。
+    ///
+    /// @return "video" / "audio" / "merge"
+    /// @author mkc
+    /// @date 2026-12-27 14:37:16
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Phase::Video => "video",
+            Phase::Audio => "audio",
+            Phase::Merge => "merge",
+        }
+    }
+}
 
 /// 单行进度解析出的三元组。
 ///
@@ -65,6 +96,48 @@ pub fn parse_playlist_item(line: &str) -> Option<(u32, u32)> {
     });
     let cap = re.captures(line.trim_end())?;
     Some((cap[1].parse().ok()?, cap[2].parse().ok()?))
+}
+
+/// 解析阶段标记行：Destination 行按目标文件扩展名分轨，Merger 行标记合并。
+///
+/// @param line stdout 按 CR/LF 切出的文本段（已去尾部换行）
+/// @return 下载阶段；进度行、非媒体目标等返回 None
+/// @author mkc
+/// @date 2026-12-27 14:37:16
+pub fn parse_phase_line(line: &str) -> Option<Phase> {
+    static DEST_RE: OnceLock<Regex> = OnceLock::new();
+    static MERGE_RE: OnceLock<Regex> = OnceLock::new();
+    let line = line.trim_end();
+    let merge_re = MERGE_RE.get_or_init(|| {
+        Regex::new(r#"^\[Merger\]\s+Merging formats into\s+"(.*)"$"#).unwrap()
+    });
+    if merge_re.is_match(line) {
+        return Some(Phase::Merge);
+    }
+    let dest_re = DEST_RE.get_or_init(|| {
+        Regex::new(r"^\[download\]\s+Destination:\s+(.*)$").unwrap()
+    });
+    let path = dest_re.captures(line)?.get(1)?.as_str();
+    classify_dest(path)
+}
+
+/**
+ * Destination 路径按文件扩展名归类下载轨：纯字符串取扩展名，不依赖平台路径语义。
+ *
+ * @param path yt-dlp 输出的目标文件路径
+ * @return 媒体扩展名对应的阶段；非媒体扩展名返回 None
+ * @author mkc
+ * @date 2026-12-27 14:37:16
+ */
+fn classify_dest(path: &str) -> Option<Phase> {
+    let name = path.rsplit(['/', '\\']).next()?;
+    let ext = name.rfind('.')?;
+    let ext = name[ext + 1..].to_ascii_lowercase();
+    match ext.as_str() {
+        "m4a" | "mp3" | "aac" | "opus" => Some(Phase::Audio),
+        "mp4" | "mkv" | "webm" | "flv" | "m4v" | "mov" => Some(Phase::Video),
+        _ => None,
+    }
 }
 
 /// 把 `512.00KiB/s` / `5.00MiB/s` / `1024.00B/s` 转成字节每秒。
@@ -168,5 +241,34 @@ mod tests {
         assert!(parse_playlist_item("[download]  42.3% of ~  12.34MiB at   512.00KiB/s ETA 00:25").is_none());
         assert!(parse_playlist_item("[download] Destination: D:\\Music\\x.m4a").is_none());
         assert!(parse_playlist_item("[download] Downloading item abc of 79").is_none());
+    }
+
+    #[test]
+    fn phase_video_dest() {
+        assert_eq!(parse_phase_line("[download] Destination: D:\\Video\\x.f30077.mp4"), Some(Phase::Video));
+    }
+
+    #[test]
+    fn phase_audio_dest() {
+        assert_eq!(parse_phase_line("[download] Destination: D:\\Video\\x.f30280.m4a"), Some(Phase::Audio));
+    }
+
+    #[test]
+    fn phase_merger_line() {
+        assert_eq!(
+            parse_phase_line("[Merger] Merging formats into \"D:\\Video\\x.mp4\""),
+            Some(Phase::Merge)
+        );
+    }
+
+    #[test]
+    fn phase_percent_line_is_none() {
+        assert!(parse_phase_line("[download]  42.3% of ~  12.34MiB at   512.00KiB/s ETA 00:25").is_none());
+    }
+
+    #[test]
+    fn phase_non_media_dest_is_none() {
+        assert!(parse_phase_line("[download] Destination: D:\\Video\\info.json").is_none());
+        assert!(parse_phase_line("[download] Destination: D:\\Video\\noext").is_none());
     }
 }

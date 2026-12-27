@@ -15,6 +15,7 @@ import {
 	probeResolutions,
 	probeSource,
 	setSettings,
+	type DownloadPhase,
 	type PageInfo,
 	type ProbeResult,
 	type TaskView,
@@ -329,12 +330,35 @@ function toggleAll() {
 	}
 }
 
+/** 下载阶段的界面文案：双轨两遍进度靠阶段前缀区分，避免误读为进度回退 */
+const phaseLabel: Record<DownloadPhase, string> = { video: '视频轨', audio: '音频轨', merge: '合并中' };
+
+/**
+ * 任务队列行速率列文案：带阶段时显示「阶段 百分比 · 速率」，
+ * 无阶段（音频模式与后置步骤）维持原有仅速率展示。
+ *
+ * @param t 队列任务
+ * @return 该行的速率列文本；非下载中为空串
+ * @author mkc
+ * @date 2026-12-27 14:37:46
+ */
+function queueCellText(t: TaskView): string {
+	if (t.state !== 'downloading') {
+		return '';
+	}
+	if (t.phase) {
+		return `${phaseLabel[t.phase]} ${t.percent.toFixed(0)}% · ${formatSpeed(t.speedBps)}`;
+	}
+	return formatSpeed(t.speedBps);
+}
+
 onMounted(async () => {
 	const u1 = await onProgress((p) => {
 		const t = tasks.value.find((x) => x.id === p.taskId);
 		if (t) {
 			t.percent = p.percent;
 			t.speedBps = p.speedBps;
+			t.phase = p.phase;
 		}
 		if (p.page != null) {
 			downloadingPage.value.set(p.taskId, p.page);
@@ -443,7 +467,7 @@ onBeforeUnmount(() => {
 					<span class="state" :data-state="t.state">{{ t.state }}</span>
 					<span class="name">{{ t.albumTitle }}（{{ t.pages.length }} 页）</span>
 					<span class="bar"><i :style="{ width: Math.min(t.percent, 100) + '%' }" /></span>
-					<span class="speed">{{ t.state === 'downloading' ? formatSpeed(t.speedBps) : '' }}</span>
+					<span class="speed">{{ queueCellText(t) }}</span>
 					<button v-if="t.state === 'pending' || t.state === 'downloading'" class="btn-danger-text" @click="cancelTask(t.id).then(refresh)">
 						取消
 					</button>

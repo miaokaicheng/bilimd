@@ -4,6 +4,8 @@
 //! @date 2026-12-27 11:11:40
 //! @update mkc
 //! @updateDate 2026-12-27 12:46:30
+//! @update mkc
+//! @updateDate 2026-12-27 14:37:46
 
 use std::path::Path;
 use std::process::Stdio;
@@ -14,7 +16,7 @@ use tokio::io::{AsyncReadExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::args::{build_yt_dlp_args, DownloadJob};
-use super::progress::{parse_download_line, parse_playlist_item, DownloadProgress};
+use super::progress::{parse_download_line, parse_phase_line, parse_playlist_item, DownloadProgress, Phase};
 use super::tools::{resolve_tool, tool_missing_hint};
 
 /// 引擎可执行与前置参数：测试注入假脚本，生产默认 `yt-dlp` 无前缀。
@@ -42,13 +44,16 @@ impl Default for EngineConfig {
 
 /// 运行器推给队列的事件：进度更新或任务收尾。
 /// `item` 为最近一次 `Downloading item N of M` 解析结果，随进度事件透传给队列做页码映射。
+/// `phase` 为最近一次阶段行（Destination/Merger）解析结果，视频模式的进度条靠它区分双轨与合并。
 ///
 /// @author mkc
 /// @date 2026-12-27 11:11:40
 /// @update mkc
 /// @updateDate 2026-12-27 12:36:35
+/// @update mkc
+/// @updateDate 2026-12-27 14:37:46
 pub enum RunnerEvent {
-    Progress { task_id: i64, progress: DownloadProgress, item: Option<(u32, u32)> },
+    Progress { task_id: i64, progress: DownloadProgress, item: Option<(u32, u32)>, phase: Option<Phase> },
     Finished { task_id: i64, result: Result<(), String> },
 }
 
@@ -78,6 +83,8 @@ pub enum RunnerEvent {
 /// @updateDate 2026-12-27 12:46:30
 /// @update mkc
 /// @updateDate 2026-12-27 13:06:07
+/// @update mkc
+/// @updateDate 2026-12-27 14:37:46
 pub async fn run(
     task_id: i64,
     job: &DownloadJob,
@@ -120,6 +127,8 @@ pub async fn run(
     let mut chunk = [0u8; 4096];
     // 条目行先于进度行出现，记住最近一条供后续进度段携带
     let mut current_item: Option<(u32, u32)> = None;
+    // 阶段行（Destination/Merger）先于对应进度段出现，记住最近一条随进度携带
+    let mut current_phase: Option<Phase> = None;
     // 取消轮询用 interval 而非每轮重建 sleep：进度行密集时 sleep 分支永远轮不到，取消延迟无上界
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
     let finish = loop {
@@ -127,15 +136,15 @@ pub async fn run(
             maybe = reader.read(&mut chunk) => match maybe {
                 Ok(n) if n == 0 => {
                     // EOF：无分隔符的尾段按完整段处理，进度不能因缺换行丢掉
-                    drain_segments(&mut acc, true, task_id, &mut current_item, &tx);
+                    drain_segments(&mut acc, true, task_id, &mut current_item, &mut current_phase, &tx);
                     break child.wait().await.ok();
                 }
                 Ok(n) => {
                     acc.extend_from_slice(&chunk[..n]);
-                    drain_segments(&mut acc, false, task_id, &mut current_item, &tx);
+                    drain_segments(&mut acc, false, task_id, &mut current_item, &mut current_phase, &tx);
                 }
                 Err(_) => {
-                    drain_segments(&mut acc, true, task_id, &mut current_item, &tx);
+                    drain_segments(&mut acc, true, task_id, &mut current_item, &mut current_phase, &tx);
                     break None;
                 }
             },
@@ -182,15 +191,19 @@ pub async fn run(
 /// @param flush true 表示输入已结束，残留字节即便无分隔符也按完整段处理
 /// @param task_id 回写在进度事件里的队列任务号
 /// @param current_item 最近一次条目行解析结果，随条目段更新
+/// @param current_phase 最近一次阶段行解析结果，随阶段段更新
 /// @param tx 事件出口
 ///
 /// @author mkc
 /// @date 2026-12-27 12:46:30
+/// @update mkc
+/// @updateDate 2026-12-27 14:37:46
 fn drain_segments(
     acc: &mut Vec<u8>,
     flush: bool,
     task_id: i64,
     current_item: &mut Option<(u32, u32)>,
+    current_phase: &mut Option<Phase>,
     tx: &UnboundedSender<RunnerEvent>,
 ) {
     loop {
@@ -208,8 +221,17 @@ fn drain_segments(
         if let Some(item) = parse_playlist_item(line) {
             *current_item = Some(item);
         }
+        // 阶段先于百分比解析：同一批输出里 Destination 行要生效在紧随的进度段上
+        if let Some(phase) = parse_phase_line(line) {
+            *current_phase = Some(phase);
+        }
         if let Some(p) = parse_download_line(line) {
-            let _ = tx.send(RunnerEvent::Progress { task_id, progress: p, item: *current_item });
+            let _ = tx.send(RunnerEvent::Progress {
+                task_id,
+                progress: p,
+                item: *current_item,
+                phase: *current_phase,
+            });
         }
     }
 }
