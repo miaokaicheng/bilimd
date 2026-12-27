@@ -44,7 +44,12 @@ const filteredPages = computed(() => {
 	return pages.value.filter((p) => p.part.toLowerCase().includes(kw) || String(p.page).includes(kw));
 });
 
-/** 全选复选框勾选态：有分P且全部分P均已勾选。 */
+/**
+ * 全选复选框勾选态：有分P且全部分P均已勾选。
+ *
+ * @author mkc
+ * @date 2026-12-27 12:28:02
+ */
 const allChecked = computed(() => pages.value.length > 0 && checked.value.size === pages.value.length);
 
 async function refresh() {
@@ -87,11 +92,21 @@ async function start() {
 	}
 }
 
-// 选择输出根目录：取消选择不改动现值
+/**
+ * 打开系统目录选择器更新输出根目录；选择器报错时写入 probeError 展示。
+ *
+ * @return 无返回值；取消选择时保持当前目录不变
+ * @author mkc
+ * @date 2026-12-27 12:28:02
+ */
 async function pickDir() {
-	const dir = await open({ directory: true });
-	if (dir) {
-		outRoot.value = dir;
+	try {
+		const dir = await open({ directory: true });
+		if (dir) {
+			outRoot.value = dir;
+		}
+	} catch (e) {
+		probeError.value = String(e);
 	}
 }
 
@@ -162,12 +177,11 @@ onBeforeUnmount(() => {
 
 		<section class="panel pages-panel">
 			<div class="pages-head">
-				<h2 class="section-title">分P<span class="badge">{{ pageKeyword ? filteredPages.length + '/' + pages.length : pages.length }}</span></h2>
-				<input v-model="pageKeyword" class="search" placeholder="搜索分P名 / 页码" :disabled="pages.length === 0" />
 				<label class="select-all">
 					<input type="checkbox" :checked="allChecked" :disabled="pages.length === 0" @change="toggleAll" />
-					<span>全选</span>
 				</label>
+				<h2 class="section-title">分P<span class="badge">{{ pageKeyword ? filteredPages.length + '/' + pages.length : pages.length }}</span></h2>
+				<input v-model="pageKeyword" class="search" placeholder="搜索分P名 / 页码" :disabled="pages.length === 0" />
 				<button class="btn-primary" :disabled="checked.size === 0 || !probedBvid" @click="start">下载 {{ checked.size }} 首</button>
 			</div>
 			<ul class="pages">
@@ -374,7 +388,6 @@ input[type='checkbox'] {
 .select-all {
 	display: inline-flex;
 	align-items: center;
-	gap: 5px;
 	cursor: pointer;
 	white-space: nowrap;
 	color: var(--text);
