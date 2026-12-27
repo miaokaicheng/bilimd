@@ -22,6 +22,7 @@ export interface TaskView {
 	pages: number[];
 	outDir: string;
 	multiPart: boolean;
+	convertMp3: boolean;
 	state: 'pending' | 'downloading' | 'done' | 'failed' | 'skipped';
 	percent: number;
 	speedBps: number | null;
@@ -49,8 +50,9 @@ export function enqueue(
 	outDir: string,
 	pages: number[],
 	multiPart: boolean,
+	convertMp3: boolean = false,
 ): Promise<{ taskIds: number[] }> {
-	return invoke('enqueue', { bvid, albumTitle, outDir, pages, multiPart });
+	return invoke('enqueue', { bvid, albumTitle, outDir, pages, multiPart, convertMp3 });
 }
 
 export function cancelTask(taskId: number): Promise<void> {

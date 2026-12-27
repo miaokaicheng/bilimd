@@ -8,6 +8,7 @@ use tauri::Emitter;
 use tokio::sync::mpsc;
 
 use crate::engine::args::DownloadJob;
+use crate::engine::post::convert_to_mp3;
 use crate::engine::runner::{run, EngineConfig, RunnerEvent};
 
 /// 任务状态机取值：排队 → 下载中 → 完成/失败，archive 全覆盖则直接跳过。
@@ -28,6 +29,8 @@ pub enum TaskState {
 ///
 /// @author mkc
 /// @date 2026-12-27 11:21:05
+/// @update mkc
+/// @updateDate 2026-12-27 11:53:10
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
@@ -37,6 +40,7 @@ pub struct Task {
     pub pages: Vec<u32>,
     pub out_dir: PathBuf,
     pub multi_part: bool,
+    pub convert_mp3: bool,
     pub state: TaskState,
     pub percent: f64,
     pub speed_bps: Option<f64>,
@@ -114,9 +118,12 @@ impl Queue {
     /// @param pages 勾选页码
     /// @param archived 启动时从 archive.txt 读出的已下集合
     /// @param multi_part 视频本身是否多分P（决定命令行 parse-metadata，与勾选数量无关）
+    /// @param convert_mp3 下载成功后是否逐文件转码 mp3（spec §9，默认关）
     /// @return 新任务 id（M1 恒为单任务）
     /// @author mkc
     /// @date 2026-12-27 11:21:05
+    /// @update mkc
+    /// @updateDate 2026-12-27 11:53:10
     pub fn enqueue(
         &self,
         bvid: &str,
@@ -125,6 +132,7 @@ impl Queue {
         pages: &[u32],
         archived: &HashSet<(String, u32)>,
         multi_part: bool,
+        convert_mp3: bool,
     ) -> Vec<i64> {
         let kept: Vec<u32> = pages
             .iter()
@@ -140,6 +148,7 @@ impl Queue {
             pages: if all_skipped { pages.to_vec() } else { kept },
             out_dir: out_dir.to_path_buf(),
             multi_part,
+            convert_mp3,
             state: if all_skipped { TaskState::Skipped } else { TaskState::Pending },
             percent: if all_skipped { 100.0 } else { 0.0 },
             speed_bps: None,
@@ -252,6 +261,8 @@ impl Queue {
 /// @date 2026-12-27 11:21:05
 /// @update mkc
 /// @updateDate 2026-12-27 11:25:25
+/// @update mkc
+/// @updateDate 2026-12-27 11:53:10
 pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::UnboundedReceiver<i64>) {
     tauri::async_runtime::spawn(async move {
         while let Some(id) = rx.recv().await {
@@ -275,10 +286,11 @@ pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::Unbounde
                 multi_part: task.multi_part,
             };
             // run 的入参按引用消费，借用不能跨 tokio::spawn 的 'static 边界，
-            // 故 job/cfg/cancel/tx 全部 move 进子协程内部再取引用
+            // 故 job/cfg/cancel/tx 全部 move 进子协程内部再取引用；本地留一份 cancel 供转码阶段查取消
             let cfg = EngineConfig::default();
+            let cancel_for_run = cancel.clone();
             let handle = tokio::spawn(async move {
-                run(id, &job, &cfg, cancel, ev_tx).await;
+                run(id, &job, &cfg, cancel_for_run, ev_tx).await;
             });
             let mut result = Ok(());
             while let Some(ev) = ev_rx.recv().await {
@@ -305,6 +317,11 @@ pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::Unbounde
             if handle.await.is_err() {
                 result = Err("引擎任务异常终止".into());
             }
+            // 转码与下载共用同一 worker 循环（单进程不变量）：yt-dlp 退出后串行跑 ffmpeg。
+            // 取消标志位延后到转码结束再摘除，转码阶段的 cancel 仍能经标志位生效。
+            if result.is_ok() && task.convert_mp3 {
+                result = convert_task_mp3(&app, &q, id, &task, &cancel).await;
+            }
             q.cancel_flags.lock().unwrap().remove(&id);
             if result.is_ok() {
                 // 成功后把本次页码补写进内存视图即可；文件行由 yt-dlp 自己追加
@@ -318,6 +335,53 @@ pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::Unbounde
             let _ = app.emit("queue://changed", ());
         }
     });
+}
+
+/// 把本任务勾选页在专辑目录内的 m4a/m4s 产物逐条转码为 mp3。
+/// 页码按 `NNN-` 三位前缀匹配文件名；目录缺失或某页无对应产物跳过不报错（下载侧 --ignore-errors 可能留下空洞）。
+/// 任一文件转码失败即整体报错并保留全部原始文件（含已转出的 mp3），由调用方迁移到 Failed；
+/// 全部成功才由调用方迁移到 Done。进度事件只重发当前 percent 不伪造数值，状态迁移仍走 emit_state。
+///
+/// @param app 事件出口句柄
+/// @param q 任务队列共享句柄（读当前任务快照的 percent）
+/// @param id 任务号
+/// @param task try_begin 时的任务快照（取 pages 与 out_dir）
+/// @param cancel 取消标志位；逐文件之间检查，置位即以取消收尾
+/// @return 全部转码成功返回 Ok(())；失败或取消返回 Err（转码文案）
+/// @author mkc
+/// @date 2026-12-27 11:53:10
+async fn convert_task_mp3(
+    app: &tauri::AppHandle,
+    q: &Arc<Queue>,
+    id: i64,
+    task: &Task,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    for &page in &task.pages {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("已取消（转码阶段）".into());
+        }
+        let prefix = format!("{page:03}-");
+        let Ok(entries) = std::fs::read_dir(&task.out_dir) else { continue };
+        for e in entries.flatten() {
+            let path = e.path();
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+            if ext != "m4a" && ext != "m4s" {
+                continue;
+            }
+            convert_to_mp3(&path).await.map_err(|err| format!("转码失败（{name}）：{err}"))?;
+            let percent = q.get(id).percent;
+            let _ = app.emit(
+                "task://progress",
+                ProgressEvent { task_id: id, percent, speed_bps: None, eta_s: None },
+            );
+        }
+    }
+    Ok(())
 }
 
 /// 发 `task://state` 事件并顺带刷新队列视图。
@@ -348,7 +412,7 @@ mod tests {
         for p in job_pages() {
             archived.insert(("BV1X".to_string(), p));
         }
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false);
         assert_eq!(ids.len(), 1);
         let t = q.get(ids[0]);
         assert_eq!(t.state, TaskState::Skipped);
@@ -359,7 +423,7 @@ mod tests {
         let q = Queue::new_for_test();
         let mut archived = std::collections::HashSet::new();
         archived.insert(("BV1X".to_string(), 2u32));
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false);
         let t = q.get(ids[0]);
         assert_eq!(t.pages, vec![1, 3]);
         assert_eq!(t.state, TaskState::Pending);
@@ -368,7 +432,7 @@ mod tests {
     #[test]
     fn cancel_pending_marks_failed_cancelled() {
         let q = Queue::new_for_test();
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, false);
         q.cancel(ids[0]);
         let t = q.get(ids[0]);
         assert_eq!(t.state, TaskState::Failed);
@@ -378,9 +442,18 @@ mod tests {
     #[test]
     fn try_begin_on_failed_task_returns_none() {
         let q = Queue::new_for_test();
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, false);
         q.cancel(ids[0]);
         assert!(q.try_begin(ids[0]).is_none());
         assert_eq!(q.get(ids[0]).state, TaskState::Failed);
+    }
+
+    #[test]
+    fn enqueue_carries_convert_mp3_flag() {
+        let q = Queue::new_for_test();
+        let on = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, true);
+        let off = q.enqueue("BV1Y", "专辑", std::path::Path::new("D:\\tmp\\y"), &job_pages(), &Default::default(), true, false);
+        assert!(q.get(on[0]).convert_mp3);
+        assert!(!q.get(off[0]).convert_mp3);
     }
 }

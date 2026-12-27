@@ -74,10 +74,13 @@ pub async fn list_pages(state: State<'_, AppState>, bvid: String) -> Result<Vec<
 /// @param out_dir 专辑目录绝对路径
 /// @param pages 勾选页码（至少一个）
 /// @param multi_part 视频是否多分P（前端按探测到的总页数传，非勾选数）
+/// @param convert_mp3 下载成功后是否转码 mp3；None 视为 false（旧前端不传该参数）
 /// @return 新任务 id 列表
 /// @throws String 未勾选任何分P
 /// @author mkc
 /// @date 2026-12-27 11:22:30
+/// @update mkc
+/// @updateDate 2026-12-27 11:53:10
 #[tauri::command]
 pub async fn enqueue(
     state: State<'_, AppState>,
@@ -86,13 +89,14 @@ pub async fn enqueue(
     out_dir: String,
     pages: Vec<u32>,
     multi_part: bool,
+    convert_mp3: Option<bool>,
 ) -> Result<EnqueueResult, String> {
     if pages.is_empty() {
         return Err("至少勾选一个分P".into());
     }
     let dir = PathBuf::from(&out_dir);
     let archived = read_archive_set(&dir.join("archive.txt"));
-    let ids = state.queue.enqueue(&bvid, &album_title, &dir, &pages, &archived, multi_part);
+    let ids = state.queue.enqueue(&bvid, &album_title, &dir, &pages, &archived, multi_part, convert_mp3.unwrap_or(false));
     Ok(EnqueueResult { task_ids: ids })
 }
 
