@@ -1,112 +1,169 @@
-use std::collections::{HashMap, HashSet};
+//! DB 落地的 track×kind 级调度器：一行 download_task = 一次单页 yt-dlp 运行（`-I <page>`）。
+//! 队列真相在 SQLite（重启不丢），内存只保留在途任务的取消标志与唤醒通道；
+//! 单进程全局串行不变：worker 逐条取任务，下载与后置步骤（转码/弹幕/探测）同协程顺序执行。
+
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
+use serde_json::Value;
 use tauri::Emitter;
 use tokio::sync::mpsc;
 
 use crate::bili::client::BiliClient;
-use crate::bili::danmaku::{danmaku_plan, xml_file_name};
-use crate::engine::args::DownloadJob;
-use crate::engine::post::{collect_mp3_sources, convert_to_mp3, mp3_output_path, probe_page_heights, FfmpegConfig};
+use crate::bili::danmaku::xml_file_name;
+use crate::engine::archive::remove_archive_line;
+use crate::engine::args::{archive_file_name, DownloadJob};
+use crate::engine::post::{
+    collect_mp3_sources, convert_to_mp3_with, find_media_by_prefix, mp3_output_path,
+    probe_video_height, FfmpegConfig, VIDEO_EXTS,
+};
 use crate::engine::runner::{run, EngineConfig, RunnerEvent};
+use crate::store::{FileState, Kind, Store, TaskOpts, TaskState};
 
-/// 任务状态机取值：排队 → 下载中 → 完成/失败，archive 全覆盖则直接跳过。
+/// 任务视图状态：task://state 事件与 list_tasks 快照共用的前端口径。
+/// 与库内 TaskState 的差异仅在命名过渡：queued→pending、running→downloading，
+/// 另保留 skipped（曲目文件级）与 cancelled（任务取消）。
 ///
 /// @author mkc
-/// @date 2026-12-27 11:21:05
+/// @date 2026-12-27 16:20:00
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum TaskState {
+pub enum ViewState {
     Pending,
     Downloading,
     Done,
     Failed,
     Skipped,
+    Cancelled,
 }
 
-/// 队列任务：前端 TaskView 即本结构的 camelCase 序列化。
+impl ViewState {
+    /// 库内任务状态 → 前端视图状态。
+    ///
+    /// @param state 库中 download_task.state 对应值
+    /// @return 视图状态
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
+    fn from_db(state: TaskState) -> ViewState {
+        match state {
+            TaskState::Queued => ViewState::Pending,
+            TaskState::Running => ViewState::Downloading,
+            TaskState::Done => ViewState::Done,
+            TaskState::Failed => ViewState::Failed,
+            TaskState::Cancelled => ViewState::Cancelled,
+        }
+    }
+}
+
+/// 模式 → 事件载荷字符串（与库内 kind 列同值）。
+///
+/// @param kind 下载模式
+/// @return "audio" / "video"
+/// @author mkc
+/// @date 2026-12-27 16:20:00
+fn kind_str(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Audio => "audio",
+        Kind::Video => "video",
+    }
+}
+
+/// list_tasks 快照行：字段口径即前端 TaskView，新增 trackId/kind。
+/// 页码集合恒为单元素（一行任务 = 一个分P），out_dir/cookies 等取入队时的 opts 快照。
 ///
 /// @author mkc
-/// @date 2026-12-27 11:21:05
-/// @update mkc
-/// @updateDate 2026-12-27 11:53:10
-/// @update mkc
-/// @updateDate 2026-12-27 15:09:48
-/// @update mkc
-/// @updateDate 2026-12-27 17:49:40
-/// @update mkc
-/// @updateDate 2026-12-27 14:06:58
-/// @update mkc
-/// @updateDate 2026-12-27 14:37:46
+/// @date 2026-12-27 16:20:00
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Task {
+pub struct TaskView {
     pub id: i64,
+    pub track_id: i64,
+    pub kind: &'static str,
     pub bvid: String,
     pub album_title: String,
     pub pages: Vec<u32>,
-    pub out_dir: PathBuf,
+    pub out_dir: String,
     pub multi_part: bool,
     pub convert_mp3: bool,
-    /// true 下载视频（mp4），false 下载音频（m4a）
     pub video: bool,
-    /// 入队时从设置读取的 cookies 文件路径，随任务透传给引擎
-    pub cookies: Option<PathBuf>,
-    /// 视频画质上限（高度像素），None 为自动；仅视频模式生效
     pub height: Option<u32>,
-    /// 下载成功后是否逐页抓取弹幕 XML；仅视频模式生效
     pub danmaku: bool,
-    /// 页码→产物实际视频高度（px）；视频任务下载成功后回填，音频任务恒为空
+    pub cookies: Option<String>,
+    /// (页码, 实际视频高度 px)，仅视频模式且已探测时有值
     pub page_heights: Vec<(u32, u32)>,
-    pub state: TaskState,
+    pub state: ViewState,
     pub percent: f64,
     pub speed_bps: Option<f64>,
-    /// 当前下载阶段（video/audio/merge 小写串）；音频模式与后置步骤为 None
+    /// 下载阶段标签：DB 不持久化阶段，快照恒为 None，运行期由事件流提供
     pub phase: Option<String>,
     pub error: Option<String>,
 }
 
-/// `task://progress` 事件载荷。
-/// `page` 为当前进度所属分P页码：由事件流中的条目序号映射而来，后端不落地页级状态，
-/// 前端据 progress/state 事件自行推导每页显示；终态仍以 `task://state` 为准。
-/// `phase` 为当前下载阶段（video/audio/merge），音频模式恒为 None。
+/// 事件出口抽象：生产走 Tauri AppHandle，测试收集进内存向量断言。
 ///
 /// @author mkc
-/// @date 2026-12-27 11:21:05
-/// @update mkc
-/// @updateDate 2026-12-27 12:36:35
-/// @update mkc
-/// @updateDate 2026-12-27 14:37:46
+/// @date 2026-12-27 16:20:00
+pub trait TaskSink: Send + Sync {
+    /// 发送一条事件。
+    ///
+    /// @param event 事件名（task://progress 等）
+    /// @param payload camelCase 载荷
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
+    fn emit(&self, event: &str, payload: Value);
+}
+
+/// 生产事件出口：经 AppHandle 转发给前端监听。
+///
+/// @author mkc
+/// @date 2026-12-27 16:20:00
+pub struct AppSink(pub tauri::AppHandle);
+
+impl TaskSink for AppSink {
+    fn emit(&self, event: &str, payload: Value) {
+        let _ = self.0.emit(event, payload);
+    }
+}
+
+/// `task://progress` 事件载荷：track 级任务恒单页，page 即本任务页码；
+/// 新增 trackId/kind 供曲目行定位，旧字段保留兼容 UI 过渡。
+///
+/// @author mkc
+/// @date 2026-12-27 16:20:00
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProgressEvent {
     task_id: i64,
+    track_id: i64,
+    kind: &'static str,
     percent: f64,
     speed_bps: Option<f64>,
     eta_s: Option<u64>,
-    page: Option<u32>,
+    page: u32,
     phase: Option<String>,
 }
 
 /// `task://state` 事件载荷。
 ///
 /// @author mkc
-/// @date 2026-12-27 11:21:05
+/// @date 2026-12-27 16:20:00
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StateEvent {
     task_id: i64,
-    state: TaskState,
+    track_id: i64,
+    kind: &'static str,
+    state: ViewState,
     error: Option<String>,
 }
 
-/// `task://resolution` 事件载荷：视频任务下载成功后的逐页实际高度。
+/// `task://resolution` 事件载荷：视频任务下载成功后的实际高度回传（单页）。
 ///
 /// @author mkc
-/// @date 2026-12-27 14:06:58
+/// @date 2026-12-27 16:20:00
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ResolutionEvent {
@@ -114,409 +171,477 @@ struct ResolutionEvent {
     page_heights: Vec<(u32, u32)>,
 }
 
-/// 进程内任务队列：全局串行执行（同时最多 1 个 yt-dlp），SQLite 版在 M2 替换。
+/// DB 调度器：入队写库并唤醒 worker，取消经在途标志位或库状态落点，重启恢复靠 wake_all_queued。
+/// exec_cfg 为 yt-dlp 运行配置（默认同目录优先解析，测试注入假脚本）；
+/// ffmpeg_cfg 同理覆盖转码与分辨率探测两个后置步骤（测试注入假 ffmpeg）。
 ///
 /// @author mkc
-/// @date 2026-12-27 11:21:05
-pub struct Queue {
-    next_id: AtomicI64,
-    tasks: Mutex<Vec<Task>>,
+/// @date 2026-12-27 16:20:00
+pub struct Scheduler {
+    pub store: Arc<Store>,
+    pub exec_cfg: EngineConfig,
+    pub ffmpeg_cfg: FfmpegConfig,
     cancel_flags: Mutex<HashMap<i64, Arc<AtomicBool>>>,
     tx: Mutex<Option<mpsc::UnboundedSender<i64>>>,
 }
 
-impl Queue {
-    /// 构造队列并绑定 worker 通道发送端。
+impl Scheduler {
+    /// 构造调度器并绑定 worker 通道；运行配置取生产默认。
     ///
-    /// @param tx 任务 id 出队通道，enqueue 成功后向其投递
-    /// @return 可跨线程共享的队列句柄
+    /// @param store 已建表的存储层共享句柄
+    /// @return (调度器句柄, 任务 id 唤醒通道接收端)，接收端交给 spawn_worker
     /// @author mkc
-    /// @date 2026-12-27 11:21:05
-    pub fn new(tx: mpsc::UnboundedSender<i64>) -> Arc<Self> {
-        Arc::new(Self {
-            next_id: AtomicI64::new(1),
-            tasks: Mutex::new(Vec::new()),
-            cancel_flags: Mutex::new(HashMap::new()),
-            tx: Mutex::new(Some(tx)),
-        })
+    /// @date 2026-12-27 16:20:00
+    pub fn new(store: Arc<Store>) -> (Arc<Self>, mpsc::UnboundedReceiver<i64>) {
+        Self::build(store, EngineConfig::default(), FfmpegConfig::default())
     }
 
-    /// 测试专用构造：通道接收端立即丢弃，投递失败静默。
+    /// 测试专用构造：注入假引擎与假 ffmpeg 配置。
     ///
-    /// @return 未接 worker 的独立队列
+    /// @param store 临时库存储层
+    /// @param exec_cfg 假 yt-dlp 运行配置
+    /// @param ffmpeg_cfg 假 ffmpeg 运行配置（转码/探测）
+    /// @return (调度器句柄, 唤醒通道接收端)
     /// @author mkc
-    /// @date 2026-12-27 11:21:05
+    /// @date 2026-12-27 16:20:00
     #[cfg(test)]
-    pub(crate) fn new_for_test() -> Arc<Self> {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        Self::new(tx)
+    pub(crate) fn with_cfg(
+        store: Arc<Store>,
+        exec_cfg: EngineConfig,
+        ffmpeg_cfg: FfmpegConfig,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<i64>) {
+        Self::build(store, exec_cfg, ffmpeg_cfg)
     }
 
-    /// 入队一个视频的分P下载：archive 已覆盖的页被剔除，全部覆盖且转码、弹幕都未开才直接 Skipped。
-    /// 全被 archive 覆盖但开了转码或弹幕时仍走 Pending（下载阶段靠 archive 快速空跑，后置阶段补产物）。
+    /// 共用构造体：新建通道并挂载发送端。
     ///
-    /// @param bvid 视频号
-    /// @param album_title 专辑名（同时是目录名的来源展示）
-    /// @param out_dir 专辑目录
-    /// @param pages 勾选页码
-    /// @param archived 启动时从对应模式 archive 文件读出的已下集合
-    /// @param multi_part 视频本身是否多分P（决定命令行 parse-metadata，与勾选数量无关）
-    /// @param convert_mp3 下载成功后是否逐文件转码 mp3（spec §9，默认关）
-    /// @param video true 走视频模式（DASH 合并 mp4），false 音频模式
-    /// @param cookies cookies.txt 路径，None 不带；随任务透传给引擎
-    /// @param height 视频画质上限（高度像素），None 为自动；仅视频模式生效
-    /// @param danmaku 下载成功后是否逐页抓取弹幕 XML；仅视频模式生效
-    /// @return 新任务 id（M1 恒为单任务）
+    /// @param store 存储层
+    /// @param exec_cfg yt-dlp 配置
+    /// @param ffmpeg_cfg ffmpeg 配置
+    /// @return (调度器句柄, 接收端)
     /// @author mkc
-    /// @date 2026-12-27 11:21:05
-    /// @update mkc
-    /// @updateDate 2026-12-27 11:53:10
-    /// @update mkc
-    /// @updateDate 2026-12-27 12:00:31
-    /// @update mkc
-    /// @updateDate 2026-12-27 15:09:48
-    /// @update mkc
-    /// @updateDate 2026-12-27 17:50:12
-    /// @update mkc
-    /// @updateDate 2026-12-27 14:06:58
-    /// @update mkc
-    /// @updateDate 2026-12-27 14:37:46
+    /// @date 2026-12-27 16:20:00
+    fn build(
+        store: Arc<Store>,
+        exec_cfg: EngineConfig,
+        ffmpeg_cfg: FfmpegConfig,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<i64>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                store,
+                exec_cfg,
+                ffmpeg_cfg,
+                cancel_flags: Mutex::new(HashMap::new()),
+                tx: Mutex::new(Some(tx)),
+            }),
+            rx,
+        )
+    }
+
+    /// 入队一组分P任务：每页 ensure_track_file + insert_task(queued) + 唤醒投递。
+    /// 不做 archive 预筛——去重由 yt-dlp `--download-archive` 空跑兜底，后置步骤仍需派发。
+    ///
+    /// @param album_id 已建档专辑 id
+    /// @param pages 勾选页码（内部排序去重；页无 track 行整体报错且不落任何任务）
+    /// @param kind 下载模式
+    /// @param opts 任务选项快照（cookies/画质/转码/弹幕/目录）
+    /// @return (task_id, track_id) 列表，按任务 id 升序
+    /// @throws String 某页未建档或写库失败
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
     pub fn enqueue(
         &self,
-        bvid: &str,
-        album_title: &str,
-        out_dir: &Path,
+        album_id: i64,
         pages: &[u32],
-        archived: &HashSet<(String, u32)>,
-        multi_part: bool,
-        convert_mp3: bool,
-        video: bool,
-        cookies: Option<PathBuf>,
-        height: Option<u32>,
-        danmaku: bool,
-    ) -> Vec<i64> {
-        let kept: Vec<u32> = pages
-            .iter()
-            .copied()
-            .filter(|p| !archived.contains(&(bvid.to_string(), *p)))
-            .collect();
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        // 转码/弹幕开启时即使全部页已在 archive 也要派发任务：后置阶段失败重试正是这种场景
-        let all_skipped = kept.is_empty() && !convert_mp3 && !danmaku;
-        let task = Task {
-            id,
-            bvid: bvid.to_string(),
-            album_title: album_title.to_string(),
-            pages: if kept.is_empty() { pages.to_vec() } else { kept },
-            out_dir: out_dir.to_path_buf(),
-            multi_part,
-            convert_mp3,
-            video,
-            cookies,
-            height,
-            danmaku,
-            page_heights: Vec::new(),
-            state: if all_skipped { TaskState::Skipped } else { TaskState::Pending },
-            percent: if all_skipped { 100.0 } else { 0.0 },
-            speed_bps: None,
-            phase: None,
-            error: None,
+        kind: Kind,
+        opts: &TaskOpts,
+    ) -> Result<Vec<(i64, i64)>, String> {
+        let mut sorted = pages.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let tracks = self.store.list_tracks(album_id)?;
+        let mut picked = Vec::with_capacity(sorted.len());
+        for page in sorted {
+            let track = tracks
+                .iter()
+                .find(|(t, _)| t.page == page)
+                .ok_or_else(|| format!("分P {page} 未建档，请先刷新分P列表"))?
+                .0
+                .clone();
+            picked.push(track);
+        }
+        let mut ids = Vec::with_capacity(picked.len());
+        for track in picked {
+            self.store.ensure_track_file(track.id, kind)?;
+            let task_id = self.store.insert_task(track.id, kind, opts)?;
+            ids.push((task_id, track.id));
+        }
+        if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+            for (task_id, _) in &ids {
+                let _ = tx.send(*task_id);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// 取消任务：在途（已注册取消标志）置标志只杀当前页；未开跑的直接落库 cancelled。
+    /// 后续 queued 任务不受影响（行级取消粒度）。
+    ///
+    /// @param task_id 任务 id
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
+    pub fn cancel(&self, task_id: i64) {
+        if let Some(flag) = self.cancel_flags.lock().unwrap().get(&task_id).cloned() {
+            flag.store(true, Ordering::SeqCst);
+            return;
+        }
+        let _ = self
+            .store
+            .set_task_state(task_id, TaskState::Cancelled, Some("已取消（尚未开始）"));
+    }
+
+    /// 启动恢复：把库中全部 queued 任务按 id 升序推入唤醒通道。
+    /// 需在 reset_running_to_queued 之后调用；取数失败静默（启动路径不因队列残亏阻断）。
+    ///
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
+    pub fn wake_all_queued(&self) {
+        let Ok(ids) = self.store.queued_task_ids() else {
+            return;
         };
-        self.tasks.lock().unwrap().push(task);
-        if !all_skipped {
-            if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+        if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+            for id in ids {
                 let _ = tx.send(id);
             }
         }
-        vec![id]
     }
 
-    /// 快照当前全部任务（前端轮询 list_tasks 用）。
+    /// 任务快照列表（list_tasks 命令消费）：任务行联 track/album 还原前端 TaskView 口径。
+    /// 曲目/专辑行被外部删除的孤儿任务静默跳过。
     ///
-    /// @return 任务克隆列表，按入队顺序
+    /// @param limit 最多返回条数（id 倒序）
+    /// @return 视图列表；仅 DB 查询失败返回 Err
     /// @author mkc
-    /// @date 2026-12-27 11:21:05
-    pub fn list(&self) -> Vec<Task> {
-        self.tasks.lock().unwrap().clone()
-    }
-
-    /// 按 id 取任务快照。
-    ///
-    /// @param id 任务号
-    /// @return 任务克隆
-    /// @throws panic id 不存在时直接 panic（id 全部来自本队列，属程序性错误）
-    /// @author mkc
-    /// @date 2026-12-27 11:21:05
-    pub fn get(&self, id: i64) -> Task {
-        self.tasks.lock().unwrap().iter().find(|t| t.id == id).cloned().expect("task not found")
-    }
-
-    /// 条件迁移 Pending → Downloading：单次持锁内检查并改状态，取消无法插入中间态。
-    ///
-    /// @param id 任务号
-    /// @return 迁移成功返回任务克隆；非 Pending（已取消/已跳过）返回 None
-    /// @author mkc
-    /// @date 2026-12-27 11:25:25
-    pub fn try_begin(&self, id: i64) -> Option<Task> {
-        let mut tasks = self.tasks.lock().unwrap();
-        let t = tasks.iter_mut().find(|t| t.id == id)?;
-        if t.state != TaskState::Pending {
-            return None;
+    /// @date 2026-12-27 16:20:00
+    pub fn task_list(&self, limit: i64) -> Result<Vec<TaskView>, String> {
+        let rows = self.store.list_tasks(limit)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(track) = self.store.track_by_id(row.track_id)? else {
+                continue;
+            };
+            let Some(album) = self.store.album_by_id(track.album_id)? else {
+                continue;
+            };
+            let file_height = self
+                .store
+                .get_track_files(row.track_id)?
+                .into_iter()
+                .find(|f| f.kind == row.kind)
+                .and_then(|f| f.height);
+            let video = row.kind == Kind::Video;
+            out.push(TaskView {
+                id: row.id,
+                track_id: row.track_id,
+                kind: kind_str(row.kind),
+                bvid: album.bvid,
+                album_title: row.opts.album_title,
+                pages: vec![track.page],
+                out_dir: row.opts.out_dir,
+                multi_part: album.page_count > 1,
+                convert_mp3: row.opts.convert_mp3,
+                video,
+                height: row.opts.height,
+                danmaku: row.opts.danmaku,
+                cookies: row.opts.cookies,
+                page_heights: if video {
+                    file_height.map(|h| vec![(track.page, h)]).unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
+                state: ViewState::from_db(row.state),
+                percent: row.progress * 100.0,
+                speed_bps: row.speed_bps,
+                phase: None,
+                error: row.error,
+            });
         }
-        t.state = TaskState::Downloading;
-        t.error = None;
-        Some(t.clone())
+        Ok(out)
     }
 
-    /// 取消任务：排队中直接置 Failed(取消)；执行中通过标志位杀子进程。
+    /// 执行一条任务的完整生命周期（状态变更同步写库 + 事件）。
+    /// 取消标志注册先于 queued→running 迁移，cancel 看到 running 必然拿得到标志位。
     ///
-    /// @param id 任务号
+    /// @param sched 调度器（store + 引擎配置 + 取消标志表）
+    /// @param sink 事件出口
+    /// @param bili B 站客户端；None 时弹幕后置步骤按失败收尾（测试不触网）
+    /// @param id 任务 id
     /// @author mkc
-    /// @date 2026-12-27 11:21:05
-    pub fn cancel(&self, id: i64) {
-        let flag = self.cancel_flags.lock().unwrap().get(&id).cloned();
-        let mut tasks = self.tasks.lock().unwrap();
-        if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
-            if t.state == TaskState::Pending {
-                t.state = TaskState::Failed;
-                t.error = Some("已取消（尚未开始）".into());
+    /// @date 2026-12-27 16:20:00
+    pub(crate) async fn exec_task(
+        sched: &Scheduler,
+        sink: &dyn TaskSink,
+        bili: Option<&BiliClient>,
+        id: i64,
+    ) {
+        let store = sched.store.as_ref();
+        let Ok(Some(row)) = store.task_by_id(id) else {
+            return;
+        };
+        if row.state != TaskState::Queued {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        sched.cancel_flags.lock().unwrap().insert(id, cancel.clone());
+        // begin_task 原子迁移 queued→running 并 attempts+1：与 cancel 的落库取消互斥，无中间态
+        if !store.begin_task(id).unwrap_or(false) {
+            sched.cancel_flags.lock().unwrap().remove(&id);
+            return;
+        }
+        let kind = row.kind;
+        let video = kind == Kind::Video;
+        emit_state(sink, id, row.track_id, kind, ViewState::Downloading, None);
+
+        let track = match store.track_by_id(row.track_id) {
+            Ok(Some(t)) => t,
+            _ => {
+                finish_failed(sched, sink, id, row.track_id, kind, "曲目记录缺失");
+                sched.cancel_flags.lock().unwrap().remove(&id);
                 return;
             }
-        }
-        drop(tasks);
-        if let Some(f) = flag {
-            f.store(true, Ordering::SeqCst);
-        }
-    }
+        };
+        let album = match store.album_by_id(track.album_id) {
+            Ok(Some(a)) => a,
+            _ => {
+                finish_failed(sched, sink, id, track.id, kind, "专辑记录缺失");
+                sched.cancel_flags.lock().unwrap().remove(&id);
+                return;
+            }
+        };
+        let dir = PathBuf::from(&row.opts.out_dir);
+        let page = track.page;
+        let files = store.get_track_files(track.id).unwrap_or_default();
+        let file_row = files.iter().find(|f| f.kind == kind).cloned();
+        let existing_height = file_row.as_ref().and_then(|f| f.height);
 
-    /// 更新任务状态与错误信息（worker 内部迁移用）；终态一并清掉阶段标签。
-    ///
-    /// @param id 任务号
-    /// @param state 目标状态
-    /// @param error 失败原因；非 Failed 传 None
-    /// @author mkc
-    /// @date 2026-12-27 11:21:05
-    /// @update mkc
-    /// @updateDate 2026-12-27 14:37:46
-    fn set_state(&self, id: i64, state: TaskState, error: Option<String>) {
-        let mut tasks = self.tasks.lock().unwrap();
-        if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
-            t.state = state;
-            t.error = error;
-            t.phase = None;
+        // 归档行修复：对账判定「archive 有行但产物文件缺失」的行，spawn 前删掉该行，
+        // 否则 yt-dlp 按档跳过、产物永远补不上；archive 唯一一处写路径，在本串行 worker 内完成
+        let mut result: Result<(), String> = Ok(());
+        let needs_repair = file_row
+            .as_ref()
+            .is_some_and(|f| f.state == FileState::Failed && f.error.as_deref() == Some("产物文件缺失"));
+        if needs_repair {
+            result = remove_archive_line(&dir.join(archive_file_name(video)), &album.bvid, page)
+                .map(|_| ());
+            if result.is_err() {
+                result = Err(format!(
+                    "归档行修复失败：{}",
+                    result.as_ref().err().unwrap()
+                ));
+            }
         }
-    }
 
-    /// 更新任务进度字段（不触发事件，emit 由 worker 直接做）。
-    ///
-    /// @param id 任务号
-    /// @param percent 百分比 0-100
-    /// @param speed 瞬时速率（字节/秒），未知传 None
-    /// @param phase 当前下载阶段小写串（video/audio/merge），未知或非双轨传 None
-    /// @author mkc
-    /// @date 2026-12-27 11:21:05
-    /// @update mkc
-    /// @updateDate 2026-12-27 14:37:46
-    fn set_progress(&self, id: i64, percent: f64, speed: Option<f64>, phase: Option<&'static str>) {
-        let mut tasks = self.tasks.lock().unwrap();
-        if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
-            t.percent = percent;
-            t.speed_bps = speed;
-            t.phase = phase.map(str::to_string);
+        if result.is_ok() && !cancel.load(Ordering::SeqCst) {
+            let job = DownloadJob {
+                bvid: album.bvid.clone(),
+                pages: vec![page],
+                out_dir: dir.clone(),
+                album_title: row.opts.album_title.clone(),
+                // 多分P口径：以建档时的总页数判定，与勾选数量无关
+                multi_part: album.page_count > 1,
+                video,
+                cookies: row.opts.cookies.as_deref().map(PathBuf::from),
+                height: row.opts.height,
+            };
+            result = run_download(sched, sink, id, track.id, kind, page, job, &cancel).await;
         }
-    }
-
-    /// 清掉任务阶段标签：下载结束后进入转码/弹幕/探测等后置步骤，不再是 yt-dlp 的轨道阶段。
-    ///
-    /// @param id 任务号
-    /// @author mkc
-    /// @date 2026-12-27 14:37:46
-    fn clear_phase(&self, id: i64) {
-        let mut tasks = self.tasks.lock().unwrap();
-        if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
-            t.phase = None;
+        // 转码仅音频、弹幕/探测仅视频；每步进入前查取消，置位即按取消收尾
+        if result.is_ok() && !video && row.opts.convert_mp3 {
+            if let Err(e) = convert_page(sched, sink, id, track.id, kind, page, &dir, &cancel).await {
+                result = Err(e);
+            }
         }
-    }
-
-    /// 回填任务逐页实际分辨率（list_tasks 快照即可携带，不触发事件）。
-    ///
-    /// @param id 任务号
-    /// @param page_heights (页码, 高度 px) 列表
-    /// @author mkc
-    /// @date 2026-12-27 14:06:58
-    fn set_page_heights(&self, id: i64, page_heights: &[(u32, u32)]) {
-        let mut tasks = self.tasks.lock().unwrap();
-        if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
-            t.page_heights = page_heights.to_vec();
+        if result.is_ok() && video && row.opts.danmaku {
+            result = match bili {
+                Some(c) => fetch_danmaku_page(c, &dir, page, &track.part, track.cid, &cancel).await,
+                None => Err("弹幕失败：弹幕客户端未就绪".to_string()),
+            };
+        }
+        // 产物定位（成功判定最后一道）：转码开时以 mp3 为准，缺产物按「产物文件缺失」记档
+        let mut artifact: Option<PathBuf> = None;
+        if result.is_ok() && !cancel.load(Ordering::SeqCst) {
+            artifact = locate_artifact(&dir, page, video, row.opts.convert_mp3);
+            if artifact.is_none() {
+                result = Err("产物文件缺失".into());
+            }
+        }
+        // 分辨率探测纯展示：探不到不致败，保留已有档位
+        let mut height = existing_height;
+        if result.is_ok() && video {
+            if let Some(f) = &artifact {
+                height = probe_video_height(f, &sched.ffmpeg_cfg).await.or(height);
+            }
+        }
+        let cancelled = cancel.load(Ordering::SeqCst);
+        sched.cancel_flags.lock().unwrap().remove(&id);
+        let state = if cancelled {
+            TaskState::Cancelled
+        } else if result.is_err() {
+            TaskState::Failed
+        } else {
+            TaskState::Done
+        };
+        match state {
+            TaskState::Cancelled => {
+                let _ = store.set_task_state(id, TaskState::Cancelled, Some("已取消"));
+                emit_state(sink, id, track.id, kind, ViewState::Cancelled, Some("已取消".into()));
+            }
+            TaskState::Failed => {
+                let err = result.unwrap_err();
+                let _ = store.set_task_state(id, TaskState::Failed, Some(&err));
+                let _ = store.set_track_file(track.id, kind, FileState::Failed, None, Some(&err), existing_height);
+                emit_state(sink, id, track.id, kind, ViewState::Failed, Some(err));
+            }
+            _ => {
+                let _ = store.set_task_progress(id, 1.0, None);
+                let _ = store.set_task_state(id, TaskState::Done, None);
+                let _ = store.set_track_file(track.id, kind, FileState::Done, artifact.as_deref(), None, height);
+                if video {
+                    if let Some(h) = height {
+                        let json = serde_json::to_value(ResolutionEvent {
+                            task_id: id,
+                            page_heights: vec![(page, h)],
+                        })
+                        .unwrap_or(Value::Null);
+                        sink.emit("task://resolution", json);
+                    }
+                }
+                emit_state(sink, id, track.id, kind, ViewState::Done, None);
+            }
         }
     }
 }
 
-/// 消费队列 id 的工作协程：同一时刻只 run 一个子进程（spec §7.2）。
+/// 消费唤醒通道的 worker 协程：同一时刻只有一条任务在飞（spec §7.2 单进程串行）。
 ///
 /// @param app 事件出口句柄
-/// @param q 任务队列共享句柄
-/// @param bili B 站客户端（弹幕抓取用，与 AppState 共用同一实例保闸门）
-/// @param rx 入队 id 通道接收端，所有权随协程移入
+/// @param sched 调度器共享句柄
+/// @param bili B 站客户端（弹幕抓取与命令层共用同一实例保闸门）
+/// @param rx 唤醒通道接收端，所有权随协程移入
 /// @author mkc
-/// @date 2026-12-27 11:21:05
-/// @update mkc
-/// @updateDate 2026-12-27 11:25:25
-/// @update mkc
-/// @updateDate 2026-12-27 11:53:10
-/// @update mkc
-/// @updateDate 2026-12-27 12:36:35
-/// @update mkc
-/// @updateDate 2026-12-27 15:09:48
-/// @update mkc
-/// @updateDate 2026-12-27 17:51:26
-/// @update mkc
-/// @updateDate 2026-12-27 14:06:58
-/// @update mkc
-/// @updateDate 2026-12-27 14:37:46
+/// @date 2026-12-27 16:20:00
 pub fn spawn_worker(
     app: tauri::AppHandle,
-    q: Arc<Queue>,
+    sched: Arc<Scheduler>,
     bili: Arc<BiliClient>,
     mut rx: mpsc::UnboundedReceiver<i64>,
 ) {
     tauri::async_runtime::spawn(async move {
+        let sink = AppSink(app);
         while let Some(id) = rx.recv().await {
-            // 取消标志先于状态迁移注册：cancel 看到 Downloading 时必然已能拿到标志位
-            let cancel = Arc::new(AtomicBool::new(false));
-            q.cancel_flags.lock().unwrap().insert(id, cancel.clone());
-            let task = match q.try_begin(id) {
-                Some(t) => t,
-                None => {
-                    q.cancel_flags.lock().unwrap().remove(&id);
-                    continue; // 排队中已被取消
-                }
-            };
-            emit_state(&app, id, TaskState::Downloading, None);
-            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RunnerEvent>();
-            let job = DownloadJob {
-                bvid: task.bvid.clone(),
-                pages: task.pages.clone(),
-                out_dir: task.out_dir.clone(),
-                album_title: task.album_title.clone(),
-                multi_part: task.multi_part,
-                video: task.video,
-                cookies: task.cookies.clone(),
-                height: task.height,
-            };
-            // 条目序号 → 页码映射依据：-I 选择器由 format_page_ranges 排序去重生成，
-            // yt-dlp 按该顺序逐条访问，故 item N of M 即此处排序去重后 pages[N-1]。
-            let mut ordered_pages = task.pages.clone();
-            ordered_pages.sort_unstable();
-            ordered_pages.dedup();
-            // run 的入参按引用消费，借用不能跨 tokio::spawn 的 'static 边界，
-            // 故 job/cfg/cancel/tx 全部 move 进子协程内部再取引用；本地留一份 cancel 供转码阶段查取消
-            let cfg = EngineConfig::default();
-            let cancel_for_run = cancel.clone();
-            let handle = tokio::spawn(async move {
-                run(id, &job, &cfg, cancel_for_run, ev_tx).await;
-            });
-            let mut result = Ok(());
-            while let Some(ev) = ev_rx.recv().await {
-                match ev {
-                    RunnerEvent::Progress { progress, item, phase, .. } => {
-                        q.set_progress(id, progress.percent, progress.speed_bps, phase.map(|p| p.as_str()));
-                        // 条目序号 1 起，越界（选择器为 * 等非常规展开）时不映射页码
-                        let page = item
-                            .filter(|(n, _)| *n >= 1)
-                            .and_then(|(n, _)| ordered_pages.get((n - 1) as usize).copied());
-                        let _ = app.emit(
-                            "task://progress",
-                            ProgressEvent {
-                                task_id: id,
-                                percent: progress.percent,
-                                speed_bps: progress.speed_bps,
-                                eta_s: progress.eta_s,
-                                page,
-                                phase: phase.map(|p| p.as_str().to_string()),
-                            },
-                        );
-                    }
-                    RunnerEvent::Finished { result: r, .. } => {
-                        result = r;
-                        break;
-                    }
-                }
-            }
-            // 子协程 panic 或被中止时拿不到 Finished，result 会停留在初值 Ok，必须强制置失败
-            if handle.await.is_err() {
-                result = Err("引擎任务异常终止".into());
-            }
-            // 后置步骤与下载共用同一 worker 循环（单进程不变量）：yt-dlp 退出后串行执行。
-            // 转码（音频）与弹幕（视频）互斥：commands 层已保证视频模式不转码。
-            // 取消标志位延后到后置步骤结束再摘除，后置阶段的 cancel 仍能经标志位生效。
-            q.clear_phase(id);
-            if result.is_ok() && task.convert_mp3 {
-                result = convert_task_mp3(&app, &q, id, &task, &cancel).await;
-            } else if result.is_ok() && task.video && task.danmaku {
-                result = fetch_task_danmaku(&app, &q, &bili, id, &task, &cancel).await;
-            }
-            // 分辨率回显（仅视频且前序步骤未失败）：探测纯展示，探不到/中途取消只回传已得部分，
-            // 不改任务状态；已归档（Skipped）行的分辨率由前端按需调 probe_resolutions 命令补
-            let page_heights = if result.is_ok() && task.video {
-                let cfg = FfmpegConfig::default();
-                probe_page_heights(&task.out_dir, &task.pages, &cfg, &cancel).await
-            } else {
-                Vec::new()
-            };
-            q.cancel_flags.lock().unwrap().remove(&id);
-            if !page_heights.is_empty() {
-                q.set_page_heights(id, &page_heights);
-                let _ = app.emit(
-                    "task://resolution",
-                    ResolutionEvent { task_id: id, page_heights: page_heights.clone() },
-                );
-            }
-            if result.is_ok() {
-                // 成功后把本次页码补写进内存视图即可；文件行由 yt-dlp 自己追加
-                q.set_state(id, TaskState::Done, None);
-                emit_state(&app, id, TaskState::Done, None);
-            } else {
-                let err = result.unwrap_err();
-                q.set_state(id, TaskState::Failed, Some(err.clone()));
-                emit_state(&app, id, TaskState::Failed, Some(err));
-            }
-            let _ = app.emit("queue://changed", ());
+            Scheduler::exec_task(&sched, &sink, Some(&bili), id).await;
         }
     });
 }
 
-/// 把本任务勾选页在专辑目录内的 m4a/m4s 产物逐条转码为 mp3（产物收集见 collect_mp3_sources）。
-/// 目录缺失或某页无对应产物跳过不报错（下载侧 --ignore-errors 可能留下空洞）。
-/// 任一文件失败或转码途中取消：删除本次刚产出的 mp3（半截产物若留下，重入队会被
-/// 幂等短路当成成功），再整体报错；重码失败的源文件全保留。
-/// 全部成功才由调用方迁移到 Done。进度事件只重发当前 percent 不伪造数值，状态迁移仍走 emit_state。
+/// 单页 yt-dlp 运行：进度事件透传（页码恒为本任务页）并落库进度（0~1 入库，事件发 0~100）。
 ///
-/// @param app 事件出口句柄
-/// @param q 任务队列共享句柄（读当前任务快照的 percent）
-/// @param id 任务号
-/// @param task try_begin 时的任务快照（取 pages 与 out_dir）
-/// @param cancel 取消标志位；每个文件转码前后各查一次，置位即清理并以取消收尾
-/// @return 全部转码成功返回 Ok(())；失败或取消返回 Err（转码文案）
+/// @param sched 调度器（取 exec_cfg 与 store）
+/// @param sink 事件出口
+/// @param id 任务 id
+/// @param track_id 曲目 id（事件定位）
+/// @param kind 模式
+/// @param page 本任务页码
+/// @param job 已按任务装配好的单页下载输入
+/// @param cancel 取消标志位
+/// @return 子进程正常退出 Ok(())；失败/取消为 Err（runner 文案）
 /// @author mkc
-/// @date 2026-12-27 11:53:10
-/// @update mkc
-/// @updateDate 2026-12-27 12:00:31
-/// @update mkc
-/// @updateDate 2026-12-27 14:37:46
-async fn convert_task_mp3(
-    app: &tauri::AppHandle,
-    q: &Arc<Queue>,
+/// @date 2026-12-27 16:20:00
+async fn run_download(
+    sched: &Scheduler,
+    sink: &dyn TaskSink,
     id: i64,
-    task: &Task,
+    track_id: i64,
+    kind: Kind,
+    page: u32,
+    job: DownloadJob,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let sources = collect_mp3_sources(&task.out_dir, &task.pages);
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RunnerEvent>();
+    let cfg = sched.exec_cfg.clone();
+    let cancel_for_run = cancel.clone();
+    let handle = tokio::spawn(async move {
+        run(id, &job, &cfg, cancel_for_run, ev_tx).await;
+    });
+    let mut result = Ok(());
+    while let Some(ev) = ev_rx.recv().await {
+        match ev {
+            RunnerEvent::Progress { progress, phase, .. } => {
+                let _ = sched
+                    .store
+                    .set_task_progress(id, progress.percent / 100.0, progress.speed_bps);
+                let json = serde_json::to_value(ProgressEvent {
+                    task_id: id,
+                    track_id,
+                    kind: kind_str(kind),
+                    percent: progress.percent,
+                    speed_bps: progress.speed_bps,
+                    eta_s: progress.eta_s,
+                    page,
+                    phase: phase.map(|p| p.as_str().to_string()),
+                })
+                .unwrap_or(Value::Null);
+                sink.emit("task://progress", json);
+            }
+            RunnerEvent::Finished { result: r, .. } => {
+                result = r;
+                break;
+            }
+        }
+    }
+    // 子协程 panic 或被中止时拿不到 Finished，result 会停留在初值 Ok，必须强制置失败
+    if handle.await.is_err() {
+        result = Err("引擎任务异常终止".into());
+    }
+    result
+}
+
+/// 本任务单页产物的 m4a/m4s 逐条转码 mp3（产物收集见 collect_mp3_sources）。
+/// 任一文件失败或转码途中取消：删除刚产出的 mp3（半截产物留下会被重入队幂等短路当成
+/// 成功），再整体报错；重码失败的源文件全保留。
+///
+/// @param sched 调度器（取 ffmpeg_cfg 与 store 进度）
+/// @param sink 事件出口（转码完成的脉冲事件）
+/// @param id 任务 id
+/// @param track_id 曲目 id
+/// @param kind 模式
+/// @param page 页码
+/// @param dir 专辑目录
+/// @param cancel 取消标志位
+/// @return Ok(()) 全部转码成功（目录内无待转产物也算成功，产物判定在后续定位步骤）
+/// @author mkc
+/// @date 2026-12-27 16:20:00
+async fn convert_page(
+    sched: &Scheduler,
+    sink: &dyn TaskSink,
+    id: i64,
+    track_id: i64,
+    kind: Kind,
+    page: u32,
+    dir: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let sources = collect_mp3_sources(dir, &[page]);
     for path in sources {
         if cancel.load(Ordering::SeqCst) {
             return Err("已取消（转码阶段）".into());
         }
-        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
         let output = mp3_output_path(&path);
         // 转码前已存在的 mp3 是早前成功产物，取消/失败时不得回收
         let pre_existing = output.exists();
@@ -525,7 +650,7 @@ async fn convert_task_mp3(
                 std::fs::remove_file(out).ok();
             }
         };
-        if let Err(err) = convert_to_mp3(&path).await {
+        if let Err(err) = convert_to_mp3_with(&path, &sched.ffmpeg_cfg).await {
             cleanup_partial(&output);
             return Err(format!("转码失败（{name}）：{err}"));
         }
@@ -533,286 +658,872 @@ async fn convert_task_mp3(
             cleanup_partial(&output);
             return Err("已取消（转码阶段）".into());
         }
-        let percent = q.get(id).percent;
-        let _ = app.emit(
-            "task://progress",
-            ProgressEvent { task_id: id, percent, speed_bps: None, eta_s: None, page: None, phase: None },
-        );
+        emit_progress_pulse(sched, sink, id, track_id, kind, page);
     }
     Ok(())
 }
 
-/// 把本任务勾选页的弹幕 XML 逐页落到专辑目录（文件名口径见 danmaku::xml_file_name）。
-/// 先 pagelist 建 page→cid 映射（含段名，写文件名用），再按计划逐页抓取。
-/// 页与页之间查取消；本轮新建 XML 在写盘中断或写完后取消时回收，写盘前已存在的产物保留（与转码同纪律）。
-/// 任一步失败整体报错收尾，已下载媒体不动（失败语义与转码同口径）。
-/// 进度事件只重发当前 percent 不伪造数值，状态迁移仍走 emit_state。
+/// 单页弹幕 XML 落盘（文件名口径见 danmaku::xml_file_name）：cid 直接取 track 行，
+/// 不再逐任务重拉 pagelist。本轮新建 XML 在写盘中断或写完后取消时回收，写盘前已存在的保留。
 ///
-/// @param app 事件出口句柄
-/// @param q 任务队列共享句柄（读当前任务快照的 percent）
-/// @param bili B 站客户端（pagelist 与弹幕接口共用 200ms 闸门）
-/// @param id 任务号
-/// @param task try_begin 时的任务快照（取 bvid、pages 与 out_dir）
-/// @param cancel 取消标志位；每页抓取前后各查一次，置位即清理并以取消收尾
-/// @return 全部页抓取写盘成功返回 Ok(())；失败或取消返回 Err（弹幕文案）
+/// @param bili B 站客户端
+/// @param dir 专辑目录
+/// @param page 页码
+/// @param part 分P段名（建文件名用）
+/// @param cid 弹幕接口 oid；0 表示建档时未拿到（接口旧数据缺字段）
+/// @param cancel 取消标志位
+/// @return 抓取写盘成功 Ok(())；失败或取消返回 Err（弹幕文案）
 /// @author mkc
-/// @date 2026-12-27 17:52:10
-/// @update mkc
-/// @updateDate 2026-12-27 13:57:08
-/// @update mkc
-/// @updateDate 2026-12-27 14:37:46
-async fn fetch_task_danmaku(
-    app: &tauri::AppHandle,
-    q: &Arc<Queue>,
-    bili: &Arc<BiliClient>,
-    id: i64,
-    task: &Task,
+/// @date 2026-12-27 16:20:00
+async fn fetch_danmaku_page(
+    bili: &BiliClient,
+    dir: &Path,
+    page: u32,
+    part: &str,
+    cid: u64,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let pages_info = bili
-        .pagelist(&task.bvid)
+    if cancel.load(Ordering::SeqCst) {
+        return Err("已取消（弹幕阶段）".into());
+    }
+    if cid == 0 {
+        return Err(format!("弹幕失败（{page}）：分P缺少 cid，请刷新分P列表后重试"));
+    }
+    let xml = bili
+        .danmaku_xml(cid)
         .await
-        .map_err(|e| format!("弹幕失败：获取分P信息出错：{e}"))?;
-    let cid_map: HashMap<u32, u64> = pages_info.iter().map(|p| (p.page, p.cid)).collect();
-    let part_map: HashMap<u32, &str> =
-        pages_info.iter().map(|p| (p.page, p.part.as_str())).collect();
-    let plan = danmaku_plan(&task.pages, &cid_map)?;
-    for (page, cid) in plan {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("已取消（弹幕阶段）".into());
+        .map_err(|e| format!("弹幕失败（{page}）：{e}"))?;
+    let file = dir.join(xml_file_name(page, part));
+    // 写盘前已存在的 XML 是早前成功产物，失败/取消时不得回收
+    let pre_existing = file.exists();
+    let cleanup_partial = |f: &Path| {
+        if !pre_existing {
+            std::fs::remove_file(f).ok(); // 本轮新建的半截文件不留，重入队才会重新抓取
         }
-        let xml = match bili.danmaku_xml(cid).await {
-            Ok(x) => x,
-            Err(e) => return Err(format!("弹幕失败（{page}）：{e}")),
-        };
-        let file = task
-            .out_dir
-            .join(xml_file_name(page, part_map.get(&page).copied().unwrap_or_default()));
-        // 写盘前已存在的 XML 是早前成功产物，失败/取消时不得回收
-        let pre_existing = file.exists();
-        let cleanup_partial = |f: &Path| {
-            if !pre_existing {
-                std::fs::remove_file(f).ok(); // 本轮新建的半截文件不留，重入队才会重新抓取
-            }
-        };
-        if let Err(e) = std::fs::write(&file, xml.as_bytes()) {
-            cleanup_partial(&file);
-            return Err(format!("弹幕失败（{page}）：写入文件出错：{e}"));
-        }
-        if cancel.load(Ordering::SeqCst) {
-            cleanup_partial(&file);
-            return Err("已取消（弹幕阶段）".into());
-        }
-        let percent = q.get(id).percent;
-        let _ = app.emit(
-            "task://progress",
-            ProgressEvent { task_id: id, percent, speed_bps: None, eta_s: None, page: None, phase: None },
-        );
+    };
+    if let Err(e) = std::fs::write(&file, xml.as_bytes()) {
+        cleanup_partial(&file);
+        return Err(format!("弹幕失败（{page}）：写入文件出错：{e}"));
+    }
+    if cancel.load(Ordering::SeqCst) {
+        cleanup_partial(&file);
+        return Err("已取消（弹幕阶段）".into());
     }
     Ok(())
 }
 
-/// 发 `task://state` 事件并顺带刷新队列视图。
+/// 定位单页产物绝对路径：视频按容器集合；音频开了转码以 mp3 优先，未开按 m4a/m4s/mp3。
 ///
-/// @param app 事件出口句柄
-/// @param id 任务号
-/// @param state 新状态
-/// @param error 失败原因；非 Failed 传 None
+/// @param dir 专辑目录
+/// @param page 页码
+/// @param video 是否视频模式
+/// @param convert_mp3 是否开了转码
+/// @return 产物路径；无产物 None
 /// @author mkc
-/// @date 2026-12-27 11:21:05
-fn emit_state(app: &tauri::AppHandle, id: i64, state: TaskState, error: Option<String>) {
-    let _ = app.emit("task://state", StateEvent { task_id: id, state, error });
-    let _ = app.emit("queue://changed", ());
+/// @date 2026-12-27 16:20:00
+fn locate_artifact(dir: &Path, page: u32, video: bool, convert_mp3: bool) -> Option<PathBuf> {
+    if video {
+        return find_media_by_prefix(dir, page, &VIDEO_EXTS);
+    }
+    if convert_mp3 {
+        return find_media_by_prefix(dir, page, &["mp3"])
+            .or_else(|| find_media_by_prefix(dir, page, &["m4a", "m4s"]));
+    }
+    find_media_by_prefix(dir, page, &["m4a", "m4s", "mp3"])
+}
+
+/// 后置步骤间的进度脉冲：只重发库内当前 percent，不伪造数值。
+///
+/// @param sched 调度器
+/// @param sink 事件出口
+/// @param id 任务 id
+/// @param track_id 曲目 id
+/// @param kind 模式
+/// @param page 页码
+/// @author mkc
+/// @date 2026-12-27 16:20:00
+fn emit_progress_pulse(sched: &Scheduler, sink: &dyn TaskSink, id: i64, track_id: i64, kind: Kind, page: u32) {
+    let percent = sched
+        .store
+        .task_by_id(id)
+        .ok()
+        .flatten()
+        .map(|t| t.progress * 100.0)
+        .unwrap_or(0.0);
+    let json = serde_json::to_value(ProgressEvent {
+        task_id: id,
+        track_id,
+        kind: kind_str(kind),
+        percent,
+        speed_bps: None,
+        eta_s: None,
+        page,
+        phase: None,
+    })
+    .unwrap_or(Value::Null);
+    sink.emit("task://progress", json);
+}
+
+/// 曲目记录缺失等早期失败的收尾：只落任务终态与事件（无 track 可写 track_file）。
+///
+/// @param sched 调度器
+/// @param sink 事件出口
+/// @param id 任务 id
+/// @param track_id 曲目 id（可能已不存在，仅事件定位用）
+/// @param kind 模式
+/// @param err 失败文案
+/// @author mkc
+/// @date 2026-12-27 16:20:00
+fn finish_failed(sched: &Scheduler, sink: &dyn TaskSink, id: i64, track_id: i64, kind: Kind, err: &str) {
+    let _ = sched.store.set_task_state(id, TaskState::Failed, Some(err));
+    emit_state(sink, id, track_id, kind, ViewState::Failed, Some(err.to_string()));
+}
+
+/// 发 `task://state` 事件并顺带通知队列视图刷新。
+///
+/// @param sink 事件出口
+/// @param task_id 任务 id
+/// @param track_id 曲目 id
+/// @param kind 模式
+/// @param state 新视图状态
+/// @param error 失败原因；非失败传 None
+/// @author mkc
+/// @date 2026-12-27 16:20:00
+fn emit_state(
+    sink: &dyn TaskSink,
+    task_id: i64,
+    track_id: i64,
+    kind: Kind,
+    state: ViewState,
+    error: Option<String>,
+) {
+    let json = serde_json::to_value(StateEvent {
+        task_id,
+        track_id,
+        kind: kind_str(kind),
+        state,
+        error,
+    })
+    .unwrap_or(Value::Null);
+    sink.emit("task://state", json);
+    sink.emit("queue://changed", Value::Null);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::PageMeta;
+    use std::fs;
 
-    fn job_pages() -> Vec<u32> {
-        vec![1, 2, 3]
+    /// 每测试独立临时库文件（系统临时目录 + 测试名 + 纳秒随机后缀）。
+    ///
+    /// @param name 测试名，用于拼唯一路径
+    /// @return 该测试专属的 .db 路径
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
+    fn tmp_db(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        std::env::temp_dir().join(format!("bilimd-sched-{name}-{nanos}.db"))
     }
 
-    #[test]
-    fn pages_all_in_archive_yield_skipped_task() {
-        let q = Queue::new_for_test();
-        let mut archived = std::collections::HashSet::new();
-        for p in job_pages() {
-            archived.insert(("BV1X".to_string(), p));
+    /// 删除临时库及其 WAL 附属文件。
+    ///
+    /// @param path 库文件路径
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
+    fn cleanup_db(path: &Path) {
+        fs::remove_file(path).ok();
+        fs::remove_file(path.with_extension("db-wal")).ok();
+        fs::remove_file(path.with_extension("db-shm")).ok();
+    }
+
+    /// 每测试独立临时专辑目录（已创建）。
+    ///
+    /// @param name 测试名，用于拼唯一路径
+    /// @return 目录路径
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
+    fn tmp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let dir = std::env::temp_dir().join(format!("bilimd-sched-{name}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 假引擎 fixture 脚本绝对路径。
+    ///
+    /// @param script fixture 文件名
+    /// @return tests/fixtures 下的绝对路径字符串
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
+    fn fixture(script: &str) -> String {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(script)
+            .display()
+            .to_string()
+    }
+
+    /// 假引擎配置：powershell 直接跑 fixture 脚本。
+    ///
+    /// @param script fixture 文件名
+    /// @return 可注入 Scheduler 的 EngineConfig
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
+    fn fake_engine(script: &str) -> EngineConfig {
+        EngineConfig {
+            program: "powershell".into(),
+            prefix_args: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-File".into(),
+                fixture(script),
+            ],
         }
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false, false, None, None, false);
-        assert_eq!(ids.len(), 1);
-        let t = q.get(ids[0]);
-        assert_eq!(t.state, TaskState::Skipped);
     }
 
-    #[test]
-    fn partial_archive_pages_narrow_the_job() {
-        let q = Queue::new_for_test();
-        let mut archived = std::collections::HashSet::new();
-        archived.insert(("BV1X".to_string(), 2u32));
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false, false, None, None, false);
-        let t = q.get(ids[0]);
-        assert_eq!(t.pages, vec![1, 3]);
-        assert_eq!(t.state, TaskState::Pending);
-    }
-
-    #[test]
-    fn cancel_pending_marks_failed_cancelled() {
-        let q = Queue::new_for_test();
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, false, false, None, None, false);
-        q.cancel(ids[0]);
-        let t = q.get(ids[0]);
-        assert_eq!(t.state, TaskState::Failed);
-        assert!(t.error.unwrap().contains("取消"));
-    }
-
-    #[test]
-    fn try_begin_on_failed_task_returns_none() {
-        let q = Queue::new_for_test();
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, false, false, None, None, false);
-        q.cancel(ids[0]);
-        assert!(q.try_begin(ids[0]).is_none());
-        assert_eq!(q.get(ids[0]).state, TaskState::Failed);
-    }
-
-    #[test]
-    fn enqueue_carries_convert_mp3_flag() {
-        let q = Queue::new_for_test();
-        let on = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, true, false, None, None, false);
-        let off = q.enqueue("BV1Y", "专辑", std::path::Path::new("D:\\tmp\\y"), &job_pages(), &Default::default(), true, false, false, None, None, false);
-        assert!(q.get(on[0]).convert_mp3);
-        assert!(!q.get(off[0]).convert_mp3);
-    }
-
-    #[test]
-    fn all_archived_with_convert_mp3_stays_pending_for_retry() {
-        // 转码失败后重入队：archive 已覆盖全部页，若照旧 Skipped 则永不派发、转码死路
-        let q = Queue::new_for_test();
-        let mut archived = std::collections::HashSet::new();
-        for p in job_pages() {
-            archived.insert(("BV1X".to_string(), p));
+    /// 假 ffmpeg 配置：同构注入转码与探测两个后置步骤。
+    ///
+    /// @param script fixture 文件名
+    /// @return 可注入 Scheduler 的 FfmpegConfig
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
+    fn fake_ffmpeg(script: &str) -> FfmpegConfig {
+        FfmpegConfig {
+            program: "powershell".into(),
+            prefix_args: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-File".into(),
+                fixture(script),
+            ],
         }
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, true, false, None, None, false);
-        let t = q.get(ids[0]);
-        assert_eq!(t.state, TaskState::Pending);
-        assert_eq!(t.pages, job_pages());
-        assert_eq!(t.percent, 0.0);
     }
 
-    #[test]
-    fn all_archived_without_convert_mp3_skips_as_before() {
-        let q = Queue::new_for_test();
-        let mut archived = std::collections::HashSet::new();
-        for p in job_pages() {
-            archived.insert(("BV1X".to_string(), p));
+    /// 测试事件收集器：按发出顺序记录 (事件名, 载荷)。
+    ///
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
+    struct CollectSink {
+        events: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl CollectSink {
+        /// 新建空收集器。
+        ///
+        /// @return 收集器
+        /// @author mkc
+        /// @date 2026-12-27 16:20:00
+        fn new() -> Self {
+            Self { events: Mutex::new(Vec::new()) }
         }
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false, false, None, None, false);
-        let t = q.get(ids[0]);
-        assert_eq!(t.state, TaskState::Skipped);
-        assert_eq!(t.percent, 100.0);
+
+        /// 取某事件名的全部载荷快照。
+        ///
+        /// @param event 事件名
+        /// @return 载荷列表（发出顺序）
+        /// @author mkc
+        /// @date 2026-12-27 16:20:00
+        fn payloads(&self, event: &str) -> Vec<Value> {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _)| name == event)
+                .map(|(_, payload)| payload.clone())
+                .collect()
+        }
+    }
+
+    impl TaskSink for CollectSink {
+        fn emit(&self, event: &str, payload: Value) {
+            self.events.lock().unwrap().push((event.to_string(), payload));
+        }
+    }
+
+    /// 建一张 N 页的专辑（含 track 行），返回 album_id。
+    ///
+    /// @param store 存储层
+    /// @param bvid BV 号
+    /// @param dir 专辑目录
+    /// @param page_count 页数
+    /// @return 专辑 id
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
+    fn seed_album(store: &Store, bvid: &str, dir: &Path, page_count: u32) -> i64 {
+        let album_id = store
+            .upsert_album(bvid, "调度专辑", dir, page_count)
+            .unwrap();
+        let metas: Vec<PageMeta> = (1..=page_count)
+            .map(|p| PageMeta {
+                page: p,
+                part: format!("P{p}"),
+                cid: 100 + p as u64,
+                duration: 60.0,
+            })
+            .collect();
+        store.upsert_tracks(album_id, &metas).unwrap();
+        album_id
+    }
+
+    /// 构造测试选项快照（目录固定传入，其余取默认）。
+    ///
+    /// @param dir 专辑目录
+    /// @return TaskOpts
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
+    fn opts_for(dir: &Path) -> TaskOpts {
+        TaskOpts {
+            album_title: "调度专辑".into(),
+            out_dir: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// 排空唤醒通道里已投递的任务 id。
+    ///
+    /// @param rx 通道接收端
+    /// @return 收到的 id 序列
+    /// @author mkc
+    /// @date 2026-12-27 16:20:00
+    fn drain_ids(rx: &mut mpsc::UnboundedReceiver<i64>) -> Vec<i64> {
+        let mut ids = Vec::new();
+        while let Ok(id) = rx.try_recv() {
+            ids.push(id);
+        }
+        ids
     }
 
     #[test]
-    fn enqueue_carries_video_and_cookies() {
-        let q = Queue::new_for_test();
-        let ids = q.enqueue(
-            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
-            &Default::default(), true, false, true, Some(PathBuf::from("D:\\cookies.txt")), None, false,
+    fn enqueue_expands_per_page_tasks() {
+        // 3 页 → 3 条 queued 行、id 升序；勾选乱序也按页升序展开
+        let db = tmp_db("expand");
+        let dir = tmp_dir("expand");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Ex", &dir, 3);
+        let (sched, mut rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp.ps1"), FfmpegConfig::default());
+        let ids = sched.enqueue(album_id, &[3, 1, 2], Kind::Audio, &opts_for(&dir)).unwrap();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.windows(2).all(|w| w[0].0 < w[1].0), "task_id 应升序: {ids:?}");
+        let rows = store.list_tasks(10).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.state == TaskState::Queued));
+        let mut pages: Vec<u32> = Vec::new();
+        for r in rows.iter().rev() {
+            pages.push(store.track_by_id(r.track_id).unwrap().unwrap().page);
+        }
+        assert_eq!(pages, vec![1, 2, 3]);
+        assert_eq!(drain_ids(&mut rx), ids.iter().map(|(t, _)| *t).collect::<Vec<_>>());
+        // 每页都补建了 track_file pending 行
+        for (_, track_id) in &ids {
+            let files = store.get_track_files(*track_id).unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].state, FileState::Pending);
+        }
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn enqueue_rejects_unknown_page() {
+        // 页未建档：整体报错，一条任务都不落
+        let db = tmp_db("unknown-page");
+        let dir = tmp_dir("unknown-page");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Un", &dir, 2);
+        let (sched, _rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp.ps1"), FfmpegConfig::default());
+        let err = sched.enqueue(album_id, &[1, 9], Kind::Audio, &opts_for(&dir)).unwrap_err();
+        assert!(err.contains("9"), "文案应点出缺页: {err}");
+        assert!(store.list_tasks(10).unwrap().is_empty());
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn enqueue_carries_opts_snapshot() {
+        // 任务携带 convert/height/danmaku/cookies：opts 快照随任务行入库
+        let db = tmp_db("opts");
+        let dir = tmp_dir("opts");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Op", &dir, 1);
+        let (sched, _rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp.ps1"), FfmpegConfig::default());
+        let opts = TaskOpts {
+            convert_mp3: true,
+            danmaku: false,
+            height: Some(1080),
+            cookies: Some("D:/cookies.txt".into()),
+            album_title: "opts专辑".into(),
+            out_dir: dir.to_string_lossy().to_string(),
+        };
+        let ids = sched.enqueue(album_id, &[1], Kind::Video, &opts).unwrap();
+        let row = store.task_by_id(ids[0].0).unwrap().unwrap();
+        assert_eq!(row.kind, Kind::Video);
+        assert!(row.opts.convert_mp3);
+        assert_eq!(row.opts.height, Some(1080));
+        assert_eq!(row.opts.cookies.as_deref(), Some("D:/cookies.txt"));
+        assert_eq!(row.opts.danmaku, false);
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cancel_queued_only_kills_that_task() {
+        // 取消第 2 条：该行落库 cancelled，第 1、3 条仍 queued 且唤醒投递不受影响
+        let db = tmp_db("cancel-queued");
+        let dir = tmp_dir("cancel-queued");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Ca", &dir, 3);
+        let (sched, _rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp.ps1"), FfmpegConfig::default());
+        let ids = sched.enqueue(album_id, &[1, 2, 3], Kind::Audio, &opts_for(&dir)).unwrap();
+        sched.cancel(ids[1].0);
+        let states: Vec<TaskState> = ids
+            .iter()
+            .map(|(t, _)| store.task_by_id(*t).unwrap().unwrap().state)
+            .collect();
+        assert_eq!(states, vec![TaskState::Queued, TaskState::Cancelled, TaskState::Queued]);
+        let err = store.task_by_id(ids[1].0).unwrap().unwrap().error.unwrap();
+        assert!(err.contains("取消"), "取消文案: {err}");
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn running_reset_and_wake_requeues() {
+        // 启动恢复链：running→queued 重置后，wake_all_queued 依 id 升序补投全部 queued
+        let db = tmp_db("wake");
+        let dir = tmp_dir("wake");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Wa", &dir, 3);
+        let (sched, mut rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp.ps1"), FfmpegConfig::default());
+        let ids = sched.enqueue(album_id, &[1, 2, 3], Kind::Audio, &opts_for(&dir)).unwrap();
+        drain_ids(&mut rx); // 排空入队时的首轮投递，只看 wake 的补投
+        store.set_task_state(ids[0].0, TaskState::Running, None).unwrap();
+        assert_eq!(store.reset_running_to_queued().unwrap(), 1);
+        sched.wake_all_queued();
+        assert_eq!(drain_ids(&mut rx), vec![ids[0].0, ids[1].0, ids[2].0]);
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cancel_running_kills_current_page_only() {
+        // 在途取消：杀当前页落库 cancelled，后续 queued 行原样保留
+        let db = tmp_db("cancel-running");
+        let dir = tmp_dir("cancel-running");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Cr", &dir, 2);
+        let (sched, mut rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp_slow.ps1"), FfmpegConfig::default());
+        let ids = sched.enqueue(album_id, &[1, 2], Kind::Audio, &opts_for(&dir)).unwrap();
+        drain_ids(&mut rx);
+        let sched2 = sched.clone();
+        let sink = Arc::new(CollectSink::new());
+        let sink2: Arc<dyn TaskSink + Send + Sync> = sink.clone();
+        let store2 = store.clone();
+        let first = ids[0].0;
+        let handle = tokio::spawn(async move {
+            Scheduler::exec_task(&sched2, sink2.as_ref(), None, first).await;
+        });
+        // 等第一条真正进入 running（取消标志已注册）
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if store2.task_by_id(first).unwrap().unwrap().state == TaskState::Running {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("任务未进入 running");
+        sched.cancel(first);
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("exec 未在取消后收尾")
+            .unwrap();
+        let done = store.task_by_id(first).unwrap().unwrap();
+        assert_eq!(done.state, TaskState::Cancelled);
+        assert!(done.error.unwrap().contains("取消"));
+        let second = store.task_by_id(ids[1].0).unwrap().unwrap();
+        assert_eq!(second.state, TaskState::Queued);
+        assert!(sched.cancel_flags.lock().unwrap().is_empty(), "收尾后取消标志必须摘除");
+        let states: Vec<String> = sink
+            .payloads("task://state")
+            .iter()
+            .map(|p| p["state"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(states, vec!["downloading", "cancelled"]);
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn exec_skips_non_queued_task() {
+        // 旧 try_begin 防竞态语义：已取消的行直接跳过，attempts 不加
+        let db = tmp_db("skip-cancel");
+        let dir = tmp_dir("skip-cancel");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Sk", &dir, 1);
+        let (sched, _rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp_produce_audio.ps1"), FfmpegConfig::default());
+        let ids = sched.enqueue(album_id, &[1], Kind::Audio, &opts_for(&dir)).unwrap();
+        sched.cancel(ids[0].0);
+        let sink = CollectSink::new();
+        Scheduler::exec_task(&sched, &sink, None, ids[0].0).await;
+        let row = store.task_by_id(ids[0].0).unwrap().unwrap();
+        assert_eq!(row.state, TaskState::Cancelled);
+        assert_eq!(row.attempts, 0);
+        assert!(sink.payloads("task://state").is_empty());
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn exec_success_marks_task_and_file_done() {
+        // 成功链：running→done，track_file Done 写 file_path，进度事件带 trackId/kind
+        let db = tmp_db("exec-ok");
+        let dir = tmp_dir("exec-ok");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Ok", &dir, 1);
+        let (sched, _rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp_produce_audio.ps1"), FfmpegConfig::default());
+        let ids = sched.enqueue(album_id, &[1], Kind::Audio, &opts_for(&dir)).unwrap();
+        let sink = CollectSink::new();
+        Scheduler::exec_task(&sched, &sink, None, ids[0].0).await;
+        let row = store.task_by_id(ids[0].0).unwrap().unwrap();
+        assert_eq!(row.state, TaskState::Done);
+        assert_eq!(row.attempts, 1);
+        assert!((row.progress - 1.0).abs() < 1e-9);
+        let files = store.get_track_files(ids[0].1).unwrap();
+        assert_eq!(files[0].state, FileState::Done);
+        assert_eq!(files[0].file_path.as_deref(), Some(dir.join("001-fake.m4a").to_string_lossy().as_ref()));
+        let states = sink.payloads("task://state");
+        let state_seq: Vec<&str> = states.iter().map(|p| p["state"].as_str().unwrap()).collect();
+        assert_eq!(state_seq, vec!["downloading", "done"]);
+        assert_eq!(states[1]["trackId"], serde_json::json!(ids[0].1));
+        assert_eq!(states[1]["kind"], serde_json::json!("audio"));
+        assert_eq!(states[1]["taskId"], serde_json::json!(ids[0].0));
+        let progresses = sink.payloads("task://progress");
+        assert!(!progresses.is_empty());
+        assert_eq!(progresses[0]["page"], serde_json::json!(1));
+        assert_eq!(progresses[0]["trackId"], serde_json::json!(ids[0].1));
+        assert!(!sink.payloads("queue://changed").is_empty());
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn exec_exit0_without_artifact_marks_missing_file_failed() {
+        // 引擎 0 退出但产物不在盘：任务与曲目文件同记「产物文件缺失」，为归档行修复留入口
+        let db = tmp_db("exec-noartifact");
+        let dir = tmp_dir("exec-noartifact");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Na", &dir, 1);
+        let (sched, _rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp.ps1"), FfmpegConfig::default());
+        let ids = sched.enqueue(album_id, &[1], Kind::Audio, &opts_for(&dir)).unwrap();
+        let sink = CollectSink::new();
+        Scheduler::exec_task(&sched, &sink, None, ids[0].0).await;
+        let row = store.task_by_id(ids[0].0).unwrap().unwrap();
+        assert_eq!(row.state, TaskState::Failed);
+        assert_eq!(row.error.as_deref(), Some("产物文件缺失"));
+        let files = store.get_track_files(ids[0].1).unwrap();
+        assert_eq!(files[0].state, FileState::Failed);
+        assert_eq!(files[0].error.as_deref(), Some("产物文件缺失"));
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn exec_download_failure_marks_both_failed() {
+        // 引擎非零退出：task Failed + track_file Failed 同文案，媒体文件不新增
+        let db = tmp_db("exec-fail");
+        let dir = tmp_dir("exec-fail");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Fl", &dir, 1);
+        let (sched, _rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp_fail.ps1"), FfmpegConfig::default());
+        let ids = sched.enqueue(album_id, &[1], Kind::Audio, &opts_for(&dir)).unwrap();
+        let sink = CollectSink::new();
+        Scheduler::exec_task(&sched, &sink, None, ids[0].0).await;
+        let row = store.task_by_id(ids[0].0).unwrap().unwrap();
+        assert_eq!(row.state, TaskState::Failed);
+        assert!(row.error.as_ref().unwrap().contains("退出码"), "文案: {:?}", row.error);
+        let files = store.get_track_files(ids[0].1).unwrap();
+        assert_eq!(files[0].state, FileState::Failed);
+        assert_eq!(files[0].error, row.error);
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn missing_file_repair_deletes_archive_line_and_reruns() {
+        // 对账置 Failed("产物文件缺失") 的行重跑：spawn 前删光该页归档行
+        // （单P历史裸行与 _p1 行都算该页），无关行保留，重下成功后任务与文件行转 Done
+        let db = tmp_db("repair");
+        let dir = tmp_dir("repair");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Rc", &dir, 1);
+        let track_id = store.list_tracks(album_id).unwrap()[0].0.id;
+        store
+            .set_track_file(track_id, Kind::Audio, FileState::Failed, None, Some("产物文件缺失"), None)
+            .unwrap();
+        let archive = dir.join("archive.txt");
+        fs::write(
+            &archive,
+            "bilibili BV1Rc\nbilibili BV1Rc_p1\nbilibili BV1Other\nbilibili BV1Other_p1\n",
+        )
+        .unwrap();
+        let (sched, _rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp_produce_audio.ps1"), FfmpegConfig::default());
+        let ids = sched.enqueue(album_id, &[1], Kind::Audio, &opts_for(&dir)).unwrap();
+        let sink = CollectSink::new();
+        Scheduler::exec_task(&sched, &sink, None, ids[0].0).await;
+        let kept = fs::read_to_string(&archive).unwrap();
+        assert!(!kept.contains("BV1Rc"), "该页归档行必须删净:\n{kept}");
+        assert!(kept.contains("bilibili BV1Other\n"), "无关裸行必须保留:\n{kept}");
+        assert!(kept.contains("bilibili BV1Other_p1"), "无关分页行必须保留:\n{kept}");
+        let row = store.task_by_id(ids[0].0).unwrap().unwrap();
+        assert_eq!(row.state, TaskState::Done);
+        let files = store.get_track_files(track_id).unwrap();
+        assert_eq!(files[0].state, FileState::Done);
+        assert_eq!(files[0].error, None);
+        assert_eq!(files[0].file_path.as_deref(), Some(dir.join("001-fake.m4a").to_string_lossy().as_ref()));
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn missing_file_repair_failure_fails_task() {
+        // 归档文件只读（改名替换不可行）：修复失败直接落 task Failed，
+        // 不带着坏档进 spawn，track_file 改写为修复失败文案
+        let db = tmp_db("repair-fail");
+        let dir = tmp_dir("repair-fail");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Rf", &dir, 1);
+        let track_id = store.list_tracks(album_id).unwrap()[0].0.id;
+        store
+            .set_track_file(track_id, Kind::Audio, FileState::Failed, None, Some("产物文件缺失"), None)
+            .unwrap();
+        let archive = dir.join("archive.txt");
+        fs::write(&archive, "bilibili BV1Rf\n").unwrap();
+        let mut perm = fs::metadata(&archive).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&archive, perm).unwrap();
+        let (sched, _rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp_produce_audio.ps1"), FfmpegConfig::default());
+        let ids = sched.enqueue(album_id, &[1], Kind::Audio, &opts_for(&dir)).unwrap();
+        let sink = CollectSink::new();
+        Scheduler::exec_task(&sched, &sink, None, ids[0].0).await;
+        let mut perm = fs::metadata(&archive).unwrap().permissions();
+        perm.set_readonly(false);
+        fs::set_permissions(&archive, perm).unwrap();
+        let row = store.task_by_id(ids[0].0).unwrap().unwrap();
+        assert_eq!(row.state, TaskState::Failed);
+        assert!(row.error.unwrap().contains("归档行修复失败"));
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn exec_video_probes_height_and_writes_path() {
+        // 视频链：产物 mp4 写 file_path，注入假 ffmpeg 探得 720，发 task://resolution
+        let db = tmp_db("exec-video");
+        let dir = tmp_dir("exec-video");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Vh", &dir, 1);
+        let (sched, _rx) = Scheduler::with_cfg(
+            store.clone(),
+            fake_engine("fake_ytdlp_produce_video.ps1"),
+            fake_ffmpeg("fake_ffprobe.ps1"),
         );
-        let t = q.get(ids[0]);
-        assert!(t.video);
-        assert_eq!(t.cookies, Some(PathBuf::from("D:\\cookies.txt")));
+        let opts = TaskOpts {
+            danmaku: false,
+            height: Some(720),
+            album_title: "调度专辑".into(),
+            out_dir: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let ids = sched.enqueue(album_id, &[1], Kind::Video, &opts).unwrap();
+        let sink = CollectSink::new();
+        Scheduler::exec_task(&sched, &sink, None, ids[0].0).await;
+        let row = store.task_by_id(ids[0].0).unwrap().unwrap();
+        assert_eq!(row.state, TaskState::Done);
+        let files = store.get_track_files(ids[0].1).unwrap();
+        assert_eq!(files[0].state, FileState::Done);
+        assert_eq!(files[0].height, Some(720));
+        assert_eq!(files[0].file_path.as_deref(), Some(dir.join("001-fake.mp4").to_string_lossy().as_ref()));
+        let resolutions = sink.payloads("task://resolution");
+        assert_eq!(resolutions.len(), 1);
+        assert_eq!(resolutions[0]["pageHeights"][0][1], serde_json::json!(720));
+        // multi_part 由建档总页数判定：1 页专辑为 false
+        let views = sched.task_list(200).unwrap();
+        assert!(!views[0].multi_part);
+        assert_eq!(views[0].page_heights, vec![(1u32, 720u32)]);
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn exec_audio_convert_mp3_records_mp3_path() {
+        // 音频+转码链：假 ffmpeg 产出 mp3 后，file_path 记 mp3（转码产物优先）
+        let db = tmp_db("exec-convert");
+        let dir = tmp_dir("exec-convert");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Cv", &dir, 1);
+        let (sched, _rx) = Scheduler::with_cfg(
+            store.clone(),
+            fake_engine("fake_ytdlp_produce_audio.ps1"),
+            fake_ffmpeg("fake_ffmpeg.ps1"),
+        );
+        let opts = TaskOpts {
+            convert_mp3: true,
+            album_title: "调度专辑".into(),
+            out_dir: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let ids = sched.enqueue(album_id, &[1], Kind::Audio, &opts).unwrap();
+        let sink = CollectSink::new();
+        Scheduler::exec_task(&sched, &sink, None, ids[0].0).await;
+        assert!(dir.join("001-fake.mp3").exists(), "假 ffmpeg 未产出 mp3");
+        let row = store.task_by_id(ids[0].0).unwrap().unwrap();
+        assert_eq!(row.state, TaskState::Done);
+        let files = store.get_track_files(ids[0].1).unwrap();
+        assert_eq!(files[0].file_path.as_deref(), Some(dir.join("001-fake.mp3").to_string_lossy().as_ref()));
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn exec_convert_failure_keeps_source_and_fails() {
+        // 转码失败：报错文案带「转码失败」前缀，源 m4a 保留，任务与文件行同 Failed
+        let db = tmp_db("exec-convert-fail");
+        let dir = tmp_dir("exec-convert-fail");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Cf", &dir, 1);
+        let (sched, _rx) = Scheduler::with_cfg(
+            store.clone(),
+            fake_engine("fake_ytdlp_produce_audio.ps1"),
+            fake_ffmpeg("fake_ffmpeg_fail.ps1"),
+        );
+        let opts = TaskOpts {
+            convert_mp3: true,
+            album_title: "调度专辑".into(),
+            out_dir: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let ids = sched.enqueue(album_id, &[1], Kind::Audio, &opts).unwrap();
+        let sink = CollectSink::new();
+        Scheduler::exec_task(&sched, &sink, None, ids[0].0).await;
+        let row = store.task_by_id(ids[0].0).unwrap().unwrap();
+        assert_eq!(row.state, TaskState::Failed);
+        assert!(row.error.as_ref().unwrap().contains("转码失败"), "文案: {:?}", row.error);
+        assert!(dir.join("001-fake.m4a").exists(), "转码失败必须保留源 m4a");
+        assert!(!dir.join("001-fake.mp3").exists(), "半截 mp3 必须回收");
+        let files = store.get_track_files(ids[0].1).unwrap();
+        assert_eq!(files[0].state, FileState::Failed);
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn exec_video_danmaku_without_client_fails() {
+        // 弹幕开启但客户端未就绪（测试不触网口径）：下载成功仍按弹幕失败收尾
+        let db = tmp_db("exec-danmaku");
+        let dir = tmp_dir("exec-danmaku");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Dm", &dir, 1);
+        let (sched, _rx) = Scheduler::with_cfg(
+            store.clone(),
+            fake_engine("fake_ytdlp_produce_video.ps1"),
+            fake_ffmpeg("fake_ffprobe.ps1"),
+        );
+        let opts = TaskOpts {
+            danmaku: true,
+            album_title: "调度专辑".into(),
+            out_dir: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let ids = sched.enqueue(album_id, &[1], Kind::Video, &opts).unwrap();
+        let sink = CollectSink::new();
+        Scheduler::exec_task(&sched, &sink, None, ids[0].0).await;
+        let row = store.task_by_id(ids[0].0).unwrap().unwrap();
+        assert_eq!(row.state, TaskState::Failed);
+        assert!(row.error.unwrap().contains("弹幕失败"));
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn task_serializes_video_and_cookies_camel_case() {
-        let q = Queue::new_for_test();
-        let ids = q.enqueue(
-            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
-            &Default::default(), false, false, true, None, None, false,
-        );
-        let json = serde_json::to_value(q.get(ids[0])).unwrap();
+    fn task_view_maps_states_and_serializes_camel_case() {
+        // list_tasks 快照序列化为前端 TaskView 口径：
+        // queued→pending 映射、camelCase 字段名、phase 恒 null、pageHeights 空列表
+        let db = tmp_db("view");
+        let dir = tmp_dir("view");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let album_id = seed_album(&store, "BV1Vw", &dir, 2);
+        let (sched, _rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp.ps1"), FfmpegConfig::default());
+        let opts = TaskOpts {
+            danmaku: true,
+            height: Some(480),
+            album_title: "视图专辑".into(),
+            out_dir: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let ids = sched.enqueue(album_id, &[1, 2], Kind::Video, &opts).unwrap();
+        store.set_task_state(ids[0].0, TaskState::Running, None).unwrap();
+        store.set_task_state(ids[1].0, TaskState::Failed, Some("x")).unwrap();
+        let views = sched.task_list(200).unwrap();
+        // list_tasks 为 id 倒序：失败的第 2 页在前
+        assert_eq!(views[0].state, ViewState::Failed);
+        assert_eq!(views[1].state, ViewState::Downloading);
+        let json = serde_json::to_value(&views[1]).unwrap();
+        assert_eq!(json["state"], serde_json::json!("downloading"));
         assert_eq!(json["video"], serde_json::json!(true));
-        assert!(json.get("cookies").is_some());
-        assert_eq!(json["cookies"], serde_json::Value::Null);
-    }
-
-    #[test]
-    fn enqueue_carries_height_and_danmaku() {
-        let q = Queue::new_for_test();
-        let ids = q.enqueue(
-            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
-            &Default::default(), true, false, true, None, Some(1080), true,
-        );
-        let t = q.get(ids[0]);
-        assert_eq!(t.height, Some(1080));
-        assert!(t.danmaku);
-    }
-
-    #[test]
-    fn task_serializes_height_and_danmaku_camel_case() {
-        let q = Queue::new_for_test();
-        let ids = q.enqueue(
-            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
-            &Default::default(), false, false, true, None, Some(720), true,
-        );
-        let json = serde_json::to_value(q.get(ids[0])).unwrap();
-        assert_eq!(json["height"], serde_json::json!(720));
+        assert_eq!(json["height"], serde_json::json!(480));
         assert_eq!(json["danmaku"], serde_json::json!(true));
-        assert_eq!(json["pageHeights"], serde_json::json!([]));
-    }
-
-    #[test]
-    fn all_archived_with_danmaku_stays_pending_for_retry() {
-        // 弹幕抓取失败后重入队：archive 已覆盖全部页，若照旧 Skipped 则弹幕永远补不上
-        let q = Queue::new_for_test();
-        let mut archived = std::collections::HashSet::new();
-        for p in job_pages() {
-            archived.insert(("BV1X".to_string(), p));
-        }
-        let ids = q.enqueue(
-            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
-            &archived, true, false, true, None, None, true,
-        );
-        let t = q.get(ids[0]);
-        assert_eq!(t.state, TaskState::Pending);
-        assert_eq!(t.percent, 0.0);
-    }
-
-    #[test]
-    fn task_serializes_phase_null_by_default() {
-        let q = Queue::new_for_test();
-        let ids = q.enqueue(
-            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
-            &Default::default(), true, false, true, None, None, false,
-        );
-        let json = serde_json::to_value(q.get(ids[0])).unwrap();
+        assert_eq!(json["cookies"], serde_json::Value::Null);
         assert_eq!(json["phase"], serde_json::Value::Null);
-    }
-
-    #[test]
-    fn set_progress_writes_phase_and_terminal_state_clears_it() {
-        let q = Queue::new_for_test();
-        let ids = q.enqueue(
-            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
-            &Default::default(), true, false, true, None, None, false,
-        );
-        q.set_progress(ids[0], 62.0, None, Some("audio"));
-        assert_eq!(q.get(ids[0]).phase.as_deref(), Some("audio"));
-        q.set_state(ids[0], TaskState::Done, None);
-        assert_eq!(q.get(ids[0]).phase, None);
-    }
-
-    #[test]
-    fn clear_phase_resets_to_none() {
-        let q = Queue::new_for_test();
-        let ids = q.enqueue(
-            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
-            &Default::default(), true, false, true, None, None, false,
-        );
-        q.set_progress(ids[0], 100.0, None, Some("merge"));
-        q.clear_phase(ids[0]);
-        assert_eq!(q.get(ids[0]).phase, None);
+        assert_eq!(json["pageHeights"], serde_json::json!([]));
+        assert_eq!(json["trackId"], serde_json::json!(views[1].track_id));
+        assert_eq!(json["kind"], serde_json::json!("video"));
+        assert_eq!(json["multiPart"], serde_json::json!(true), "2 页专辑 multi_part 应为 true");
+        assert_eq!(json["pages"], serde_json::json!([1]));
+        assert_eq!(json["outDir"], serde_json::json!(dir.to_string_lossy()));
+        drop(sched);
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
     }
 }

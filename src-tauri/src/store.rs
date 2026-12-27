@@ -532,6 +532,59 @@ impl Store {
         Ok(())
     }
 
+    /// 开工迁移：单条 UPDATE 原子完成 queued→running，同时 attempts+1、清空上轮错误与进度。
+    /// 与 cancel 的落库取消天然互斥——两者都只动 queued 行，后到者改动数为 0。
+    ///
+    /// @param id 任务 id
+    /// @return true 表示本调用完成了迁移；false 表示任务已不在 queued（已取消/已终态）
+    /// @author mkc
+    /// @date 2026-12-27 16:12:00
+    pub fn begin_task(&self, id: i64) -> Result<bool, String> {
+        let conn = self.lock();
+        let n = r(conn.execute(
+            "UPDATE download_task SET state = 'running', error = NULL, progress = 0, speed_bps = NULL,
+                    attempts = attempts + 1, updated_at = datetime('now')
+             WHERE id = ?1 AND state = 'queued'",
+            params![id],
+        ))?;
+        Ok(n > 0)
+    }
+
+    /// 按 id 取单条任务行。
+    ///
+    /// @param id 任务 id
+    /// @return 任务行；不存在返回 None
+    /// @author mkc
+    /// @date 2026-12-27 16:12:00
+    pub fn task_by_id(&self, id: i64) -> Result<Option<TaskRow>, String> {
+        let conn = self.lock();
+        let sql = format!("SELECT {TASK_COLUMNS} FROM download_task WHERE id = ?1");
+        let mut stmt = r(conn.prepare(&sql))?;
+        let mut rows = r(stmt.query(params![id]))?;
+        match r(rows.next())? {
+            Some(row) => Ok(Some(Self::map_task_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 列出全部 queued 任务 id（唤醒通道补投用）。
+    ///
+    /// @return id 升序列表
+    /// @author mkc
+    /// @date 2026-12-27 16:12:00
+    pub fn queued_task_ids(&self) -> Result<Vec<i64>, String> {
+        let conn = self.lock();
+        let mut stmt = r(conn.prepare(
+            "SELECT id FROM download_task WHERE state = 'queued' ORDER BY id",
+        ))?;
+        let mut rows = r(stmt.query([]))?;
+        let mut out = Vec::new();
+        while let Some(row) = r(rows.next())? {
+            out.push(r(row.get::<_, i64>(0))?);
+        }
+        Ok(out)
+    }
+
     /// 启动恢复：把所有 running 重置回 queued（进程已死，无残留子进程）。
     ///
     /// @return 被重置的行数
@@ -621,6 +674,24 @@ impl Store {
         }
     }
 
+    /// 按主键查专辑。
+    ///
+    /// @param id 专辑 id
+    /// @return 命中返回整行；不存在返回 None
+    /// @author mkc
+    /// @date 2026-12-27 16:12:00
+    pub fn album_by_id(&self, id: i64) -> Result<Option<AlbumRow>, String> {
+        let conn = self.lock();
+        let mut stmt = r(conn.prepare(
+            "SELECT id, bvid, title, dir, page_count, created_at FROM album WHERE id = ?1",
+        ))?;
+        let mut rows = r(stmt.query(params![id]))?;
+        match r(rows.next())? {
+            Some(row) => Ok(Some(Self::map_album_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
     /// album 行映射（列序：id, bvid, title, dir, page_count, created_at）。
     ///
     /// @param row 当前结果行
@@ -662,6 +733,24 @@ impl Store {
             out.push((t, files));
         }
         Ok(out)
+    }
+
+    /// 按主键查曲目行。
+    ///
+    /// @param id 曲目 id
+    /// @return 命中返回整行；不存在返回 None
+    /// @author mkc
+    /// @date 2026-12-27 16:12:00
+    pub fn track_by_id(&self, id: i64) -> Result<Option<TrackRow>, String> {
+        let conn = self.lock();
+        let mut stmt = r(conn.prepare(
+            "SELECT id, album_id, page, part, cid, duration FROM track WHERE id = ?1",
+        ))?;
+        let mut rows = r(stmt.query(params![id]))?;
+        match r(rows.next())? {
+            Some(row) => Ok(Some(Self::map_track_row_cols(row)?)),
+            None => Ok(None),
+        }
     }
 
     /// 列出某专辑下所有 failed 的 track_file（retry_failed 的取数入口）。
@@ -863,7 +952,7 @@ mod tests {
     /// 每测试独立临时库文件（系统临时目录 + 测试名 + 纳秒随机后缀）。
     ///
     /// @param name 测试名，用于拼唯一路径
-    /// @return 本次测试专属的 .db 路径
+    /// @return 该测试专属的 .db 路径
     /// @author mkc
     /// @date 2026-12-27 15:47:04
     fn tmp_db(name: &str) -> PathBuf {
@@ -980,6 +1069,34 @@ mod tests {
         assert_eq!(tasks[0].progress, 0.5);
         assert_eq!(tasks[0].speed_bps, Some(1024.0));
         assert_eq!(tasks[0].attempts, 1);
+        drop(store);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn begin_task_atomic_and_rejects_non_queued() {
+        let path = tmp_db("begin-task");
+        let store = Store::open(&path).unwrap();
+        let album_id = store
+            .upsert_album("BV1Bg", "b", Path::new("D:/b"), 1)
+            .unwrap();
+        let pages = [PageMeta { page: 1, part: "P1".into(), cid: 1, duration: 0.0 }];
+        store.upsert_tracks(album_id, &pages).unwrap();
+        let track_id = store.list_tracks(album_id).unwrap()[0].0.id;
+        let id = store.insert_task(track_id, Kind::Audio, &TaskOpts::default()).unwrap();
+        store.set_task_progress(id, 0.4, Some(1.0)).unwrap();
+        assert!(store.begin_task(id).unwrap());
+        let row = store.task_by_id(id).unwrap().unwrap();
+        assert_eq!(row.state, TaskState::Running);
+        assert_eq!(row.attempts, 1);
+        assert_eq!(row.progress, 0.0, "开工必须清零上轮进度");
+        assert_eq!(row.speed_bps, None);
+        // 二次开工（已 running）与取消后开工均为 no-op，attempts 不再累加
+        assert!(!store.begin_task(id).unwrap());
+        store.set_task_state(id, TaskState::Cancelled, Some("已取消")).unwrap();
+        assert!(!store.begin_task(id).unwrap());
+        assert_eq!(store.task_by_id(id).unwrap().unwrap().attempts, 1);
+        assert_eq!(store.queued_task_ids().unwrap(), Vec::<i64>::new());
         drop(store);
         cleanup_db(&path);
     }

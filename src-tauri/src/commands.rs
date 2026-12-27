@@ -1,4 +1,5 @@
 //! Tauri 命令层：探源、分P列表、入队、取消、任务列表、设置与登录态检测。
+//! 入队走 DB 调度器（track 级任务）；list_albums 等新命令与 settings 表化在后续任务接管。
 //!
 //! @author mkc
 //! @date 2026-12-27 11:22:30
@@ -6,6 +7,8 @@
 //! @updateDate 2026-12-27 15:11:26
 //! @update mkc
 //! @updateDate 2026-12-27 14:06:58
+//! @update mkc
+//! @updateDate 2026-12-27 16:12:00
 
 use std::path::PathBuf;
 
@@ -15,17 +18,18 @@ use tauri::State;
 use crate::bili::client::NavInfo;
 use crate::bili::parse_source_url;
 use crate::bili::types::{ItemKind, PageInfo, ProbeResult, SourceItem, SourceKind};
-use crate::engine::archive::read_archive_set;
-use crate::engine::args::archive_file_name;
 use crate::engine::post::{probe_page_heights, FfmpegConfig};
-use crate::queue::Task;
+use crate::queue::TaskView;
 use crate::settings::{self, Settings};
+use crate::store::{Kind, PageMeta, TaskOpts};
 use crate::AppState;
 
-/// enqueue 命令返回值：M1 恒为单任务，数组结构预留批量语义。
+/// enqueue 命令返回值：task_ids 为新建的逐页任务（一页一条）。
 ///
 /// @author mkc
 /// @date 2026-12-27 11:22:30
+/// @update mkc
+/// @updateDate 2026-12-27 16:12:00
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnqueueResult {
@@ -34,7 +38,7 @@ pub struct EnqueueResult {
 
 /// 探测来源。M1 只放行视频 URL；收藏夹返回明确的不支持文案（M4 开放）。
 ///
-/// @param state 应用共享状态（BiliClient + 队列）
+/// @param state 应用共享状态（BiliClient + 调度器）
 /// @param url 用户粘贴的分享链接
 /// @return 来源标题、封面与条目列表
 /// @throws String URL 无法识别、来源暂不支持或 B 站接口错误（中文可读文案）
@@ -74,22 +78,23 @@ pub async fn list_pages(state: State<'_, AppState>, bvid: String) -> Result<Vec<
     state.bili.pagelist(&bvid).await.map_err(|e| e.to_string())
 }
 
-/// 勾选分P入队：先读目录内对应模式的 archive 文件做「只下新增」判定（spec §4.1）。
-/// 音频读 `archive.txt`、视频读 `archive_video.txt`。
+/// 勾选分P入队（track 级）：先经 pagelist 建档专辑与曲目（cid 供弹幕），
+/// 再为每个勾选页建一条 queued 任务。去重交给 yt-dlp `--download-archive` 空跑，入队不再预筛。
 /// cookies 不入参，入队时从设置读取注入，保证队列任务固化当时的配置快照。
+/// multi_part 不被消费：多分P判定以建档总页数（album.page_count）为准，参数位保留供前端现调用。
 ///
 /// @param state 应用共享状态
 /// @param bvid 视频 BV 号
 /// @param album_title 专辑名
 /// @param out_dir 专辑目录绝对路径
 /// @param pages 勾选页码（至少一个）
-/// @param multi_part 视频是否多分P（前端按探测到的总页数传，非勾选数）
+/// @param multi_part 不再消费：判定以 album.page_count 为准，参数位保留兼容前端调用
 /// @param convert_mp3 下载成功后是否转码 mp3；None 视为 false；视频模式下强制按 false 处理
 /// @param video 是否视频模式（mp4）；None 视为 false；mp4 无需转码，此模式恒不转 mp3
 /// @param height 视频画质上限（高度像素），None 为自动；仅视频模式生效
 /// @param danmaku 下载成功后是否逐页抓取弹幕 XML；None 视为 false；弹幕仅视频模式
-/// @return 新任务 id 列表
-/// @throws String 未勾选任何分P
+/// @return 新任务 id 列表（一页一条）
+/// @throws String 未勾选任何分P、建档失败或页未落库
 /// @author mkc
 /// @date 2026-12-27 11:22:30
 /// @update mkc
@@ -100,6 +105,8 @@ pub async fn list_pages(state: State<'_, AppState>, bvid: String) -> Result<Vec<
 /// @updateDate 2026-12-27 13:31:21
 /// @update mkc
 /// @updateDate 2026-12-27 17:53:44
+/// @update mkc
+/// @updateDate 2026-12-27 16:12:00
 #[tauri::command]
 pub async fn enqueue(
     state: State<'_, AppState>,
@@ -116,19 +123,63 @@ pub async fn enqueue(
     if pages.is_empty() {
         return Err("至少勾选一个分P".into());
     }
+    let _ = multi_part;
     let dir = PathBuf::from(&out_dir);
     let video = video.unwrap_or(false);
     // mp4 无需转码：视频模式强制不转 mp3，不信任前端可能残留的转码开关
     let convert_mp3 = if video { false } else { convert_mp3.unwrap_or(false) };
     // 弹幕仅视频模式：音频任务抓取口径不存在，强制关闭
     let danmaku = if video { danmaku.unwrap_or(false) } else { false };
-    let archived = read_archive_set(&dir.join(archive_file_name(video)));
-    let cookies = settings::load().cookie_path.map(PathBuf::from);
-    let ids = state.queue.enqueue(
-        &bvid, &album_title, &dir, &pages, &archived, multi_part,
-        convert_mp3, video, cookies, height, danmaku,
-    );
-    Ok(EnqueueResult { task_ids: ids })
+    let cookies = settings::load().cookie_path;
+    let album_id = upsert_album_from_pagelist(&state, &bvid, &album_title, &dir).await?;
+    let opts = TaskOpts {
+        convert_mp3,
+        danmaku,
+        height,
+        cookies,
+        album_title,
+        out_dir,
+    };
+    let kind = if video { Kind::Video } else { Kind::Audio };
+    let ids = state.sched.enqueue(album_id, &pages, kind, &opts)?;
+    Ok(EnqueueResult { task_ids: ids.into_iter().map(|(task_id, _)| task_id).collect() })
+}
+
+/// 入队前建档：pagelist 可用时刷新专辑与全部曲目元数据；
+/// 接口失败退回已建档专辑（页面缺 track 行时由调度器报错提示刷新分P列表）。
+///
+/// @param state 应用共享状态
+/// @param bvid 视频 BV 号
+/// @param album_title 专辑名
+/// @param dir 专辑目录
+/// @return 专辑 id
+/// @throws String 接口失败且该 BV 号从未建档（无法确定曲目元数据）
+/// @author mkc
+/// @date 2026-12-27 16:12:00
+async fn upsert_album_from_pagelist(
+    state: &State<'_, AppState>,
+    bvid: &str,
+    album_title: &str,
+    dir: &PathBuf,
+) -> Result<i64, String> {
+    match state.bili.pagelist(bvid).await {
+        Ok(info) => {
+            let album_id = state.store.upsert_album(bvid, album_title, dir, info.len() as u32)?;
+            let metas: Vec<PageMeta> = info
+                .iter()
+                .map(|p| PageMeta { page: p.page, part: p.part.clone(), cid: p.cid, duration: p.duration })
+                .collect();
+            state.store.upsert_tracks(album_id, &metas)?;
+            Ok(album_id)
+        }
+        Err(e) => {
+            let existing = state.store.album_by_bvid(bvid)?;
+            match existing {
+                Some(a) => Ok(a.id),
+                None => Err(format!("获取分P信息失败且该专辑未建档：{e}")),
+            }
+        }
+    }
 }
 
 /// 读取用户设置（cookies 路径等）。
@@ -175,31 +226,35 @@ pub async fn check_login(state: State<'_, AppState>) -> Result<NavInfo, String> 
     state.bili.nav(cookie_path.as_deref()).await.map_err(|e| e.to_string())
 }
 
-/// 取消任务：排队中直接置失败，执行中置取消标志杀子进程。
+/// 取消任务：未开跑的直接落库 cancelled；在途的置标志只杀当前页，后续任务不受影响。
 ///
 /// @param state 应用共享状态
 /// @param task_id 任务号
 /// @return 恒为 Ok，取消结果经事件推送
 /// @author mkc
 /// @date 2026-12-27 11:22:30
+/// @update mkc
+/// @updateDate 2026-12-27 16:12:00
 #[tauri::command]
 pub async fn cancel_task(state: State<'_, AppState>, task_id: i64) -> Result<(), String> {
-    state.queue.cancel(task_id);
+    state.sched.cancel(task_id);
     Ok(())
 }
 
-/// 任务列表快照（前端初始加载与 queue://changed 后刷新用）。
+/// 任务列表快照（前端初始加载与 queue://changed 后刷新用）：读持久任务表，最新 200 条倒序。
 ///
 /// @param state 应用共享状态
-/// @return 全部任务，按入队顺序
+/// @return 任务视图列表；读取失败按空列表兜底（快照展示路径不因 DB 抖动打断）
 /// @author mkc
 /// @date 2026-12-27 11:22:30
+/// @update mkc
+/// @updateDate 2026-12-27 16:12:00
 #[tauri::command]
-pub fn list_tasks(state: State<'_, AppState>) -> Vec<Task> {
-    state.queue.list()
+pub fn list_tasks(state: State<'_, AppState>) -> Vec<TaskView> {
+    state.sched.task_list(200).unwrap_or_default()
 }
 
-/// 按需探测专辑目录内已归档视频产物的实际分辨率（Skipped 行不派发 worker，由此命令补显）。
+/// 按需探测专辑目录内已归档视频产物的实际分辨率（产物缺失行走重试时由 worker 补探）。
 /// 只读不写：逐页按 `NNN-` 前缀定位视频文件跑 `ffmpeg -i`，探不到的页静默跳过。
 /// bvid 与 enqueue 入参对齐保留（前端复用行数据直接调用），目录内按页前缀定位文件，当前不消费。
 ///

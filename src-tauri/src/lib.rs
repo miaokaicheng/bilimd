@@ -9,34 +9,44 @@ mod settings;
 pub mod store;
 
 use bili::client::BiliClient;
-use queue::{spawn_worker, Queue};
+use queue::{spawn_worker, Scheduler};
+use store::Store;
 use tauri::Manager;
 
-/// Tauri 托管的应用共享状态：B 站客户端与内存任务队列。
+/// Tauri 托管的应用共享状态：B 站客户端、DB 调度器与存储层。
 /// 客户端用 Arc 共享：worker 弹幕抓取与命令层走同一实例，串行闸门才全局有效。
 ///
 /// @author mkc
 /// @date 2026-12-27 11:23:40
 /// @update mkc
 /// @updateDate 2026-12-27 17:54:30
+/// @update mkc
+/// @updateDate 2026-12-27 16:12:00
 pub struct AppState {
     pub bili: Arc<BiliClient>,
-    pub queue: Arc<Queue>,
+    pub sched: Arc<Scheduler>,
+    pub store: Arc<Store>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let queue = Queue::new(tx);
-    let q2 = queue.clone();
     let bili = Arc::new(BiliClient::new().expect("BiliClient 初始化失败"));
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
+            let config_dir = dirs::config_dir().ok_or("无法定位系统配置目录")?;
+            let base = config_dir.join("bilimd");
+            let store = Arc::new(Store::open(&base.join("bilimd.db"))?);
+            // 启动序：旧设置文件迁移 → archive 对账 → running 残亏重置 → 调度器接管并唤醒 queued
+            store.migrate_settings_json(&base.join("settings.json"))?;
+            store.reconcile()?;
+            store.reset_running_to_queued()?;
+            let (sched, rx) = Scheduler::new(store.clone());
             let handle = app.handle().clone();
-            spawn_worker(handle, q2.clone(), bili.clone(), rx);
-            app.manage(AppState { bili, queue: q2 });
+            spawn_worker(handle, sched.clone(), bili.clone(), rx);
+            sched.wake_all_queued();
+            app.manage(AppState { bili, sched, store });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

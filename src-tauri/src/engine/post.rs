@@ -82,10 +82,10 @@ pub async fn convert_to_mp3(input: &Path) -> Result<PathBuf, String> {
     convert_to_mp3_with(input, &FfmpegConfig::default()).await
 }
 
-/// 可注入配置的转码实现：集成测试用假 PowerShell 脚本冒充 ffmpeg。
+/// 可注入配置的转码实现：调度器与测试注入 FfmpegConfig（假 PowerShell 脚本冒充 ffmpeg）。
 /// 失败只报错不删源文件（spec §9：转码失败保留原 m4a）；
 /// 非零退出时回收半截 mp3——进入本函数前目标必不存在（存在已在上面短路返回），
-/// 故此时磁盘上的目标一定是本次进程写坏的产物。
+/// 故此时磁盘上的目标一定是当前进程写坏的产物。
 ///
 /// @param input m4a/m4s 源文件路径
 /// @param cfg 可执行与前置参数
@@ -96,7 +96,9 @@ pub async fn convert_to_mp3(input: &Path) -> Result<PathBuf, String> {
 /// @updateDate 2026-12-27 12:00:31
 /// @update mkc
 /// @updateDate 2026-12-27 13:06:07
-async fn convert_to_mp3_with(input: &Path, cfg: &FfmpegConfig) -> Result<PathBuf, String> {
+/// @update mkc
+/// @updateDate 2026-12-27 16:12:00
+pub(crate) async fn convert_to_mp3_with(input: &Path, cfg: &FfmpegConfig) -> Result<PathBuf, String> {
     let output = mp3_output_path(input);
     if output.exists() {
         return Ok(output);
