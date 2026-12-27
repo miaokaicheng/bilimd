@@ -6,6 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use super::tools::{resolve_tool, tool_missing_hint};
+
 /// ffmpeg 可执行与前置参数：测试注入假脚本，生产默认 `ffmpeg` 无前缀。
 ///
 /// @author mkc
@@ -16,14 +18,16 @@ pub struct FfmpegConfig {
     pub prefix_args: Vec<String>,
 }
 
-/// 默认配置：直接调用 PATH 上的 `ffmpeg`，不带前置参数。
+/// 默认配置：优先 EXE 同目录的 `ffmpeg.exe`，未命中退回 PATH 上的 `ffmpeg`，不带前置参数。
 ///
 /// @return 生产环境用的 FfmpegConfig
 /// @author mkc
 /// @date 2026-12-27 11:53:10
+/// @update mkc
+/// @updateDate 2026-12-27 13:06:07
 impl Default for FfmpegConfig {
     fn default() -> Self {
-        Self { program: "ffmpeg".into(), prefix_args: vec![] }
+        Self { program: resolve_tool("ffmpeg").display().to_string(), prefix_args: vec![] }
     }
 }
 
@@ -80,6 +84,8 @@ pub async fn convert_to_mp3(input: &Path) -> Result<PathBuf, String> {
 /// @date 2026-12-27 11:53:10
 /// @update mkc
 /// @updateDate 2026-12-27 12:00:31
+/// @update mkc
+/// @updateDate 2026-12-27 13:06:07
 async fn convert_to_mp3_with(input: &Path, cfg: &FfmpegConfig) -> Result<PathBuf, String> {
     let output = mp3_output_path(input);
     if output.exists() {
@@ -96,7 +102,14 @@ async fn convert_to_mp3_with(input: &Path, cfg: &FfmpegConfig) -> Result<PathBuf
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let child = cmd.spawn().map_err(|e| format!("ffmpeg 启动失败：{e}"))?;
+    let child = cmd.spawn().map_err(|e| {
+        // 裸名回退 PATH 后仍找不到才报 NotFound，此时给可操作的放置指引而非系统报错原文
+        if e.kind() == std::io::ErrorKind::NotFound {
+            tool_missing_hint("ffmpeg")
+        } else {
+            format!("ffmpeg 启动失败：{e}")
+        }
+    })?;
     let done = child.wait_with_output().await.map_err(|e| format!("ffmpeg 运行失败：{e}"))?;
     if !done.status.success() {
         // 半截产物若留在磁盘，重入队会被幂等短路当成成功，必须删掉再报错

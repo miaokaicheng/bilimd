@@ -15,6 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::args::{build_yt_dlp_args, DownloadJob};
 use super::progress::{parse_download_line, parse_playlist_item, DownloadProgress};
+use super::tools::{resolve_tool, tool_missing_hint};
 
 /// 引擎可执行与前置参数：测试注入假脚本，生产默认 `yt-dlp` 无前缀。
 ///
@@ -26,14 +27,16 @@ pub struct EngineConfig {
     pub prefix_args: Vec<String>,
 }
 
-/// 默认配置：直接调用 PATH 上的 `yt-dlp`，不带前置参数。
+/// 默认配置：优先 EXE 同目录的 `yt-dlp.exe`，未命中退回 PATH 上的 `yt-dlp`，不带前置参数。
 ///
 /// @return 生产环境用的 EngineConfig
 /// @author mkc
 /// @date 2026-12-27 11:11:40
+/// @update mkc
+/// @updateDate 2026-12-27 13:06:07
 impl Default for EngineConfig {
     fn default() -> Self {
-        Self { program: "yt-dlp".into(), prefix_args: vec![] }
+        Self { program: resolve_tool("yt-dlp").display().to_string(), prefix_args: vec![] }
     }
 }
 
@@ -73,6 +76,8 @@ pub enum RunnerEvent {
 /// @updateDate 2026-12-27 12:36:35
 /// @update mkc
 /// @updateDate 2026-12-27 12:46:30
+/// @update mkc
+/// @updateDate 2026-12-27 13:06:07
 pub async fn run(
     task_id: i64,
     job: &DownloadJob,
@@ -97,7 +102,13 @@ pub async fn run(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let _ = tx.send(RunnerEvent::Finished { task_id, result: Err(format!("启动失败：{e}")) });
+            // 裸名回退 PATH 后仍找不到才报 NotFound，此时给可操作的放置指引而非系统报错原文
+            let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                tool_missing_hint("yt-dlp")
+            } else {
+                format!("启动失败：{e}")
+            };
+            let _ = tx.send(RunnerEvent::Finished { task_id, result: Err(msg) });
             return;
         }
     };
