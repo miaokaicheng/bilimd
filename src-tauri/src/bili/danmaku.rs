@@ -1,7 +1,4 @@
 use std::collections::HashMap;
-use std::io::Read;
-
-use flate2::bufread::{DeflateDecoder, ZlibDecoder};
 
 /// 清洗分P段名为弹幕 XML 文件名片段：Windows 非法字符 `<>:"/\|?*` 逐个替换为 `_`，
 /// 再剥掉结尾的连续点号与空格。与前端 App.vue 的 sanitize 同口径（两处必须一起改）。
@@ -35,27 +32,241 @@ pub fn xml_file_name(page: u32, part: &str) -> String {
     format!("{:03}-{}.xml", page, sanitize_xml_name(part))
 }
 
-/// 弹幕响应体解码：`x/v1/dm_list.so` 返回压缩字节，先按 zlib 魔数（0x78 起头）试解，
-/// 失败再退 raw deflate，两路都解不出合法 XML 才按明文 UTF-8 兜底。
-/// 解压成功但结果不是以 `<` 开头的文本也走下一路——raw deflate 对任意字节流
-/// 可能"成功"产出乱码，用 XML 首字符做有效性校验。
+/// 单条弹幕的 XML 所需字段（protobuf DanmakuElem 子集）。
 ///
-/// @param bytes 响应体原始字节
-/// @return 解码后的 XML 文本
-/// @throws String 非受支持压缩格式且非合法 UTF-8
 /// @author mkc
-/// @date 2026-12-27 17:41:20
-pub fn decode_dm_body(bytes: &[u8]) -> Result<String, String> {
-    if bytes.first().copied() == Some(0x78) {
-        if let Some(text) = accept_xml(zlib_inflate(bytes)) {
-            return Ok(text);
+/// @date 2026-12-27 17:31:00
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DanmakuElem {
+    /// 弹幕唯一 id（XML p 属性第 8 项）
+    pub id: i64,
+    /// 出现时间：视频内毫秒数（XML p 属性按秒输出，保留小数）
+    pub time_ms: u32,
+    /// 弹幕模式：1-3 滚动、4 底部、5 顶部、6 逆向、7 高级
+    pub mode: u32,
+    /// 字号
+    pub fontsize: u32,
+    /// 颜色：0xRRGGBB
+    pub color: u32,
+    /// 弹幕池：0 普通、1 字幕、2 特殊
+    pub pool: u32,
+    /// 用户哈希（XML p 属性第 7 项）
+    pub midhash: String,
+    /// 弹幕文本
+    pub content: String,
+}
+
+/// protobuf wire format 类型编号：0 varint、1 fixed64、2 长度定界、5 fixed32。
+const WT_VARINT: u8 = 0;
+const WT_FIXED64: u8 = 1;
+const WT_BYTES: u8 = 2;
+const WT_FIXED32: u8 = 5;
+
+/// 解析单个弹幕分段的 protobuf 响应体（每段覆盖视频 6 分钟），只取重组 XML
+/// 需要的字段（弹幕列表在顶层 field 1，progress 单位毫秒），未知字段按 wire type 跳过。
+/// 空字节流返回空列表（该段无弹幕）。
+///
+/// @param bytes 分段接口响应体原始字节
+/// @return 该段弹幕列表；消息里没有 DanmakuElem 字段时为空列表
+/// @throws String 字节流截断、varint 超 64 位或字符串字段非 UTF-8
+/// @author mkc
+/// @date 2026-12-27 17:31:00
+pub fn decode_segment(bytes: &[u8]) -> Result<Vec<DanmakuElem>, String> {
+    let mut elems = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let (field, wt) = read_tag(bytes, &mut pos)?;
+        if field == 1 && wt == WT_BYTES {
+            let len = read_varint(bytes, &mut pos)? as usize;
+            elems.push(parse_elem(take(bytes, &mut pos, len)?)?);
+        } else {
+            skip_field(bytes, &mut pos, wt)?;
         }
     }
-    if let Some(text) = accept_xml(raw_inflate(bytes)) {
-        return Ok(text);
+    Ok(elems)
+}
+
+/// 组装经典格式弹幕 XML：固定头 + 每条弹幕一个 `<i p="…">` 节点，文本做 XML 转义。
+///
+/// @param cid 分 P 的 cid，写入 chatid
+/// @param elems 各分段解码出的弹幕（保持传入顺序）
+/// @return 可直接落盘的 XML 文本
+/// @author mkc
+/// @date 2026-12-27 17:31:00
+pub fn build_xml(cid: u64, elems: &[DanmakuElem]) -> String {
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<chatserver>chat.bilibili.com</chatserver><chatid>");
+    xml.push_str(&cid.to_string());
+    xml.push_str("</chatid><mission>0</mission><maxlimit>0</maxlimit><state>0</state><real_name>0</real_name><source>k-v</source>");
+    for e in elems {
+        xml.push('\n');
+        xml.push_str(&format!(
+            "<i p=\"{},{},{},{},0,{},{},{}\" segmode=\"0\">{}</i>",
+            fmt_secs(e.time_ms), e.mode, e.fontsize, e.color, e.pool, e.midhash, e.id, xml_escape(&e.content)
+        ));
     }
-    String::from_utf8(bytes.to_vec())
-        .map_err(|_| "无法解析弹幕响应：既非受支持的压缩格式也非合法 UTF-8 文本".to_string())
+    xml
+}
+
+/// 毫秒转 XML 秒数文本：整秒不带小数点，否则保留有效小数位（1175 → "1.175"）。
+///
+/// @param ms 视频内毫秒
+/// @return 秒数文本
+/// @author mkc
+/// @date 2026-12-27 17:31:00
+fn fmt_secs(ms: u32) -> String {
+    let frac = ms % 1000;
+    if frac == 0 {
+        return (ms / 1000).to_string();
+    }
+    let frac = format!("{frac:03}");
+    format!("{}.{}", ms / 1000, frac.trim_end_matches('0'))
+}
+
+/// 解析 protobuf DanmakuElem 子消息；未建模字段（权重、action、attrs 等）跳过。
+///
+/// @param bytes 子消息字节
+/// @return 单条弹幕
+/// @throws String 见 decode_segment
+/// @author mkc
+/// @date 2026-12-27 17:31:00
+fn parse_elem(bytes: &[u8]) -> Result<DanmakuElem, String> {
+    let mut e = DanmakuElem::default();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let (field, wt) = read_tag(bytes, &mut pos)?;
+        match (field, wt) {
+            (1, WT_VARINT) => e.id = read_varint(bytes, &mut pos)? as i64,
+            (2, WT_VARINT) => e.time_ms = read_varint(bytes, &mut pos)? as u32,
+            (3, WT_VARINT) => e.mode = read_varint(bytes, &mut pos)? as u32,
+            (4, WT_VARINT) => e.fontsize = read_varint(bytes, &mut pos)? as u32,
+            (5, WT_VARINT) => e.color = read_varint(bytes, &mut pos)? as u32,
+            (6, WT_BYTES) => e.midhash = read_string(bytes, &mut pos)?,
+            (7, WT_BYTES) => e.content = read_string(bytes, &mut pos)?,
+            (11, WT_VARINT) => e.pool = read_varint(bytes, &mut pos)? as u32,
+            _ => skip_field(bytes, &mut pos, wt)?,
+        }
+    }
+    Ok(e)
+}
+
+/// 读取 tag varint，拆出字段号与 wire type。
+///
+/// @param bytes 字节流
+/// @param pos 读游标（就地推进）
+/// @return (字段号, wire type)
+/// @throws String tag 截断
+/// @author mkc
+/// @date 2026-12-27 17:31:00
+fn read_tag(bytes: &[u8], pos: &mut usize) -> Result<(u32, u8), String> {
+    let raw = read_varint(bytes, pos)?;
+    Ok(((raw >> 3) as u32, (raw & 0b111) as u8))
+}
+
+/// LEB128 varint 读取，最多 10 字节。
+///
+/// @param bytes 字节流
+/// @param pos 读游标（就地推进）
+/// @return 无符号值
+/// @throws String 数据截断或超过 64 位
+/// @author mkc
+/// @date 2026-12-27 17:31:00
+fn read_varint(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let b = *bytes.get(*pos).ok_or("protobuf 解析失败：varint 数据截断")?;
+        *pos += 1;
+        val |= ((b & 0x7F) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Ok(val);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err("protobuf 解析失败：varint 超过 64 位".into());
+        }
+    }
+}
+
+/// 按 wire type 跳过一个字段值。
+///
+/// @param bytes 字节流
+/// @param pos 读游标（就地推进到值末尾）
+/// @param wt wire type
+/// @return Ok 表示已跳过；数据截断或不支持的 wire type（group 3/4）返回 Err
+/// @author mkc
+/// @date 2026-12-27 17:31:00
+fn skip_field(bytes: &[u8], pos: &mut usize, wt: u8) -> Result<(), String> {
+    match wt {
+        WT_VARINT => {
+            read_varint(bytes, pos)?;
+            Ok(())
+        }
+        WT_FIXED64 => {
+            take(bytes, pos, 8)?;
+            Ok(())
+        }
+        WT_BYTES => {
+            let len = read_varint(bytes, pos)? as usize;
+            take(bytes, pos, len)?;
+            Ok(())
+        }
+        WT_FIXED32 => {
+            take(bytes, pos, 4)?;
+            Ok(())
+        }
+        _ => Err(format!("protobuf 解析失败：不支持的 wire type {wt}")),
+    }
+}
+
+/// 读取长度定界的字符串字段。
+///
+/// @param bytes 字节流
+/// @param pos 读游标（就地推进）
+/// @return 字段文本
+/// @throws String 数据截断或非 UTF-8
+/// @author mkc
+/// @date 2026-12-27 17:31:00
+fn read_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
+    let len = read_varint(bytes, pos)? as usize;
+    let raw = take(bytes, pos, len)?;
+    String::from_utf8(raw.to_vec()).map_err(|_| "protobuf 解析失败：字符串字段非 UTF-8".into())
+}
+
+/// 从字节流按游标截取 n 字节并推进游标。
+///
+/// @param bytes 字节流
+/// @param pos 读游标
+/// @param n 截取长度
+/// @return 截出的切片
+/// @throws String 剩余长度不足 n
+/// @author mkc
+/// @date 2026-12-27 17:31:00
+fn take<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], String> {
+    let end = pos.checked_add(n).ok_or("protobuf 解析失败：长度字段溢出")?;
+    let slice = bytes.get(*pos..end).ok_or("protobuf 解析失败：长度字段超出数据范围")?;
+    *pos = end;
+    Ok(slice)
+}
+
+/// XML 文本转义：& < > " ' 五字符替换为实体。
+///
+/// @param s 原文
+/// @return 转义结果
+/// @author mkc
+/// @date 2026-12-27 17:31:00
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// 把勾选页码与 pagelist 的 page→cid 映射整理成抓取计划：排序去重后逐页取 cid。
@@ -81,72 +292,47 @@ pub fn danmaku_plan(pages: &[u32], cid_map: &HashMap<u32, u64>) -> Result<Vec<(u
     Ok(plan)
 }
 
-/// zlib 格式解压（dm_list.so 实际返回 78 9C 头的 zlib 流）。
-///
-/// @param bytes 压缩字节
-/// @return 解压结果；流损坏时返回 io 错误
-/// @author mkc
-/// @date 2026-12-27 17:41:20
-fn zlib_inflate(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    ZlibDecoder::new(bytes).read_to_end(&mut out)?;
-    Ok(out)
-}
-
-/// raw deflate（无 zlib 头）解压回退路径。
-///
-/// @param bytes 压缩字节
-/// @return 解压结果；流不合法时返回 io 错误
-/// @author mkc
-/// @date 2026-12-27 17:41:20
-fn raw_inflate(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    DeflateDecoder::new(bytes).read_to_end(&mut out)?;
-    Ok(out)
-}
-
-/// 解压结果有效性校验：能读成 UTF-8 且去前导空白后以 `<` 开头才算 XML。
-///
-/// @param res 解压结果（io 层失败直接判无效）
-/// @return 有效时返回文本，否则 None
-/// @author mkc
-/// @date 2026-12-27 17:41:20
-fn accept_xml(res: std::io::Result<Vec<u8>>) -> Option<String> {
-    let text = String::from_utf8(res.ok()?).ok()?;
-    text.trim_start().starts_with('<').then_some(text)
-}
-
-/// 用 flate2 压缩器现造测试 fixture（不落二进制文件）。
+/// 按 wire format 写 varint tag + 数值，测试手工构造 protobuf 字节用。
 ///
 /// @author mkc
-/// @date 2026-12-27 17:41:20
+/// @date 2026-12-27 17:31:00
 #[cfg(test)]
-fn zlib_compress(text: &str) -> Vec<u8> {
-    use flate2::write::ZlibEncoder;
-    use flate2::Compression;
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-    std::io::Write::write_all(&mut enc, text.as_bytes()).unwrap();
-    enc.finish().unwrap()
+fn put_varint(buf: &mut Vec<u8>, field: u32, val: u64) {
+    write_varint_raw(buf, (field as u64) << 3);
+    write_varint_raw(buf, val);
 }
 
-/// raw deflate 压缩 fixture。
+/// 按 wire format 写长度定界字段（字符串/子消息）。
 ///
 /// @author mkc
-/// @date 2026-12-27 17:41:20
+/// @date 2026-12-27 17:31:00
 #[cfg(test)]
-fn raw_deflate_compress(text: &str) -> Vec<u8> {
-    use flate2::write::DeflateEncoder;
-    use flate2::Compression;
-    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-    std::io::Write::write_all(&mut enc, text.as_bytes()).unwrap();
-    enc.finish().unwrap()
+fn put_bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+    write_varint_raw(buf, ((field as u64) << 3) | WT_BYTES as u64);
+    write_varint_raw(buf, data.len() as u64);
+    buf.extend_from_slice(data);
+}
+
+/// 裸 LEB128 编码（不含 tag）。
+///
+/// @author mkc
+/// @date 2026-12-27 17:31:00
+#[cfg(test)]
+fn write_varint_raw(buf: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let b = (val & 0x7F) as u8;
+        val >>= 7;
+        if val == 0 {
+            buf.push(b);
+            return;
+        }
+        buf.push(b | 0x80);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const SAMPLE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?><i><d p="1.5,1,25,16777215,0">测试弹幕</d></i>"#;
 
     #[test]
     fn sanitize_replaces_all_illegal_chars() {
@@ -177,28 +363,106 @@ mod tests {
     }
 
     #[test]
-    fn decodes_zlib_stream() {
-        let bytes = zlib_compress(SAMPLE_XML);
-        assert_eq!(bytes[0], 0x78);
-        assert_eq!(decode_dm_body(&bytes).unwrap(), SAMPLE_XML);
+    fn decodes_segment_with_two_elems_and_skips_unknown_fields() {
+        // 手工编码一个含 2 条弹幕的分段：未知字段（顶层 4/5、元素内 7/9/11）必须被跳过
+        let mut e1 = Vec::new();
+        put_varint(&mut e1, 1, 72057594037927935); // 10 字节大 varint id
+        put_varint(&mut e1, 2, 300500); // 多字节 varint time（毫秒）
+        put_varint(&mut e1, 3, 1);
+        put_varint(&mut e1, 4, 25);
+        put_varint(&mut e1, 5, 16777215);
+        put_bytes(&mut e1, 6, b"hashabc");
+        put_bytes(&mut e1, 7, "第一条弹幕".as_bytes());
+        put_varint(&mut e1, 9, 6); // weight：未建模，跳过
+        put_bytes(&mut e1, 10, b"prompt"); // action：未建模，跳过
+        put_varint(&mut e1, 11, 0);
+        put_bytes(&mut e1, 12, b"72057594037927935"); // idStr：未建模，跳过
+
+        let mut e2 = Vec::new();
+        put_varint(&mut e2, 1, 42);
+        put_varint(&mut e2, 2, 12500);
+        put_varint(&mut e2, 3, 5);
+        put_varint(&mut e2, 4, 36);
+        put_varint(&mut e2, 5, 255);
+        put_bytes(&mut e2, 6, b"h2");
+        put_bytes(&mut e2, 7, b"top<&>\"'x");
+        put_varint(&mut e2, 11, 2);
+
+        let mut seg = Vec::new();
+        put_bytes(&mut seg, 1, &e1);
+        put_bytes(&mut seg, 1, &e2);
+        put_varint(&mut seg, 4, 2); // 未知顶层 varint 字段
+        put_bytes(&mut seg, 5, "未知顶层长度定界字段".as_bytes());
+        let mut with_unknown = seg.clone();
+        put_varint(&mut with_unknown, 7, 9); // 未知 varint 字段
+        put_bytes(&mut with_unknown, 8, "未知长度定界字段".as_bytes());
+
+        let want = vec![
+            DanmakuElem {
+                id: 72057594037927935,
+                time_ms: 300500,
+                mode: 1,
+                fontsize: 25,
+                color: 16777215,
+                pool: 0,
+                midhash: "hashabc".into(),
+                content: "第一条弹幕".into(),
+            },
+            DanmakuElem {
+                id: 42,
+                time_ms: 12500,
+                mode: 5,
+                fontsize: 36,
+                color: 255,
+                pool: 2,
+                midhash: "h2".into(),
+                content: "top<&>\"'x".into(),
+            },
+        ];
+        assert_eq!(decode_segment(&seg).unwrap(), want);
+        assert_eq!(decode_segment(&with_unknown).unwrap(), want);
+        assert_eq!(decode_segment(&[]).unwrap(), vec![]);
     }
 
     #[test]
-    fn decodes_raw_deflate_stream() {
-        let bytes = raw_deflate_compress(SAMPLE_XML);
-        assert_eq!(decode_dm_body(&bytes).unwrap(), SAMPLE_XML);
+    fn build_xml_has_classic_header_and_escaped_items() {
+        let elems = vec![
+            DanmakuElem {
+                id: 42,
+                time_ms: 12500,
+                mode: 5,
+                fontsize: 36,
+                color: 255,
+                pool: 2,
+                midhash: "h2".into(),
+                content: "a<b>&\"'c".into(),
+            },
+            DanmakuElem::default(),
+        ];
+        let xml = build_xml(987654, &elems);
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        assert!(xml.contains("<chatserver>chat.bilibili.com</chatserver><chatid>987654</chatid>"));
+        assert!(xml.contains("<mission>0</mission><maxlimit>0</maxlimit><state>0</state><real_name>0</real_name><source>k-v</source>"));
+        assert!(xml.contains("<i p=\"12.5,5,36,255,0,2,h2,42\" segmode=\"0\">a&lt;b&gt;&amp;&quot;&apos;c</i>"));
+        assert!(xml.ends_with("<i p=\"0,0,0,0,0,0,,0\" segmode=\"0\"></i>"));
+        // 转义后正文不得残留未转义的尖括号（除标签本身外）
+        assert!(!xml.contains("a<b>"));
     }
 
     #[test]
-    fn plain_utf8_fallback() {
-        assert_eq!(decode_dm_body(SAMPLE_XML.as_bytes()).unwrap(), SAMPLE_XML);
-    }
-
-    #[test]
-    fn invalid_bytes_error() {
-        // 非 UTF-8 且非合法 deflate 流：三路全失败必须报错而不是产出乱码
-        let bytes: Vec<u8> = vec![0xFF, 0xFE, 0x01, 0x80, 0x81];
-        assert!(decode_dm_body(&bytes).is_err());
+    fn decode_segment_rejects_garbage_without_panic() {
+        // 截断 varint
+        assert!(decode_segment(&[0xFF, 0xFF]).is_err());
+        // 长度字段超出数据范围
+        assert!(decode_segment(&[0x0A, 0x7F]).is_err());
+        // group wire type 3 不支持
+        assert!(decode_segment(&[0x1B, 0x00]).is_err());
+        // varint 超 64 位（10 个续位字节）
+        assert!(decode_segment(&[0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]).is_err());
+        // 字符串字段非 UTF-8：元素内 field 7 带 0xC0 0xC1（过长编码）
+        assert!(decode_segment(&[0x0A, 0x04, 0x3A, 0x02, 0xC0, 0xC1]).is_err());
+        // JSON 错误响应体（HTTP 200 + "{" 开头）不是合法 protobuf
+        assert!(decode_segment(b"{\"code\":-400}").is_err());
     }
 
     #[test]

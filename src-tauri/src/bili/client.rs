@@ -10,6 +10,8 @@ use super::BiliError;
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const REFERER: &str = "https://www.bilibili.com/";
 const MIN_INTERVAL: Duration = Duration::from_millis(200);
+/// 单页弹幕分段数上限：每段 6 分钟，60 段覆盖 6 小时超长视频，超出即停并保留已取数据。
+const MAX_DM_SEGMENTS: u32 = 60;
 
 /// B 站开放接口客户端：全部请求串行并强制 ≥200ms 间隔，规避 412 风控。
 ///
@@ -201,28 +203,42 @@ impl BiliClient {
         })
     }
 
-    /// 抓取单页弹幕 XML（dm_list.so 接口）。响应不是统一 JSON 外层，
-    /// 而是 deflate 压缩的 XML 字节流，解压回退口径见 danmaku::decode_dm_body。
+    /// 抓取单页弹幕并重组为经典 XML（分段 protobuf 接口，每段覆盖 6 分钟）：
+    /// 自 segment_index=1 逐段请求，该段无弹幕时接口返回 304（或 200 空体），两种都视为
+    /// 取完停止；解码与组装口径见 danmaku::decode_segment 与 danmaku::build_xml。
+    /// 无弹幕时返回仅含头的 XML。
     ///
     /// @param cid 分 P 的 cid（接口 oid 参数）
-    /// @return 解码后的弹幕 XML 文本
-    /// @throws BiliError::Network 请求失败；BiliError::HttpStatus 非 200；BiliError::Parse 解压失败或响应体为空
+    /// @return 组装完成的弹幕 XML 文本
+    /// @throws BiliError::Network 请求失败；BiliError::HttpStatus 非 200 且非 304；BiliError::Parse 分段体不是合法 protobuf
     /// @author mkc
     /// @date 2026-12-27 17:46:33
+    /// @update mkc
+    /// @updateDate 2026-12-27 17:31:00
     pub async fn danmaku_xml(&self, cid: u64) -> Result<String, BiliError> {
         let oid = cid.to_string();
-        let bytes = self
-            .get_bytes(
-                "https://api.bilibili.com/x/v1/dm_list.so",
-                &[("oid", oid.as_str()), ("type", "1")],
-                None,
-            )
-            .await?;
-        let xml = super::danmaku::decode_dm_body(&bytes).map_err(BiliError::Parse)?;
-        if xml.trim().is_empty() {
-            return Err(BiliError::Parse("弹幕响应为空".into()));
+        let mut elems = Vec::new();
+        for index in 1..=MAX_DM_SEGMENTS {
+            let seg = index.to_string();
+            let bytes = match self
+                .get_bytes(
+                    "https://api.bilibili.com/x/v2/dm/web/seg.so",
+                    &[("type", "1"), ("oid", oid.as_str()), ("segment_index", seg.as_str())],
+                    None,
+                )
+                .await
+            {
+                Ok(b) => b,
+                // 304 空体表示该段起没有弹幕，正常收尾
+                Err(BiliError::HttpStatus(304)) => break,
+                Err(e) => return Err(e),
+            };
+            if bytes.is_empty() {
+                break;
+            }
+            elems.extend(super::danmaku::decode_segment(&bytes).map_err(BiliError::Parse)?);
         }
-        Ok(xml)
+        Ok(super::danmaku::build_xml(cid, &elems))
     }
 
     /// 发起 GET 并返回原始 JSON 响应体，不做外层校验（交给 unwrap_envelope）。
