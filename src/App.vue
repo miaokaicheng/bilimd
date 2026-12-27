@@ -48,6 +48,9 @@ async function refresh() {
 }
 
 async function probe() {
+	if (probing.value || !url.value.trim()) {
+		return;
+	}
 	probing.value = true;
 	probeError.value = '';
 	pages.value = [];
