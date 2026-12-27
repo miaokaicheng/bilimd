@@ -5,7 +5,6 @@ pub mod bili;
 pub mod commands;
 pub mod engine;
 mod queue;
-mod settings;
 pub mod store;
 
 use bili::client::BiliClient;
@@ -55,6 +54,9 @@ pub fn run() {
             commands::enqueue,
             commands::cancel_task,
             commands::list_tasks,
+            commands::list_albums,
+            commands::list_tracks,
+            commands::retry_failed,
             commands::get_settings,
             commands::set_settings,
             commands::check_login,

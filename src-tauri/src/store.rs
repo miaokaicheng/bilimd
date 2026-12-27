@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use crate::engine::archive::read_archive_set;
 use crate::engine::args::archive_file_name;
 use crate::engine::post::{find_media_by_prefix, VIDEO_EXTS};
-use crate::settings::Settings;
 
 /// 建库 schema：五条表 + 任务状态索引，全部 IF NOT EXISTS 保证 open 幂等。
 /// created_at/updated_at 一律由 SQL 侧 datetime('now') 生成，Rust 不造时间字符串。
@@ -97,11 +96,13 @@ impl Kind {
 
     /// 从库内字符串还原模式。
     ///
-    /// @param s 库中 kind 列的值
-    /// @return 对应模式；未知值返回 Err
+    /// @param s 库中 kind 列的值（也接受命令层传入的 mode 字符串）
+    /// @return 对应模式；未知值返回 Err（中文可读文案）
     /// @author mkc
     /// @date 2026-12-27 15:47:04
-    fn parse(s: &str) -> Result<Kind, String> {
+    /// @update mkc
+    /// @updateDate 2026-12-27 16:32:31
+    pub fn parse(s: &str) -> Result<Kind, String> {
         match s {
             "audio" => Ok(Kind::Audio),
             "video" => Ok(Kind::Video),
@@ -230,6 +231,33 @@ pub struct AlbumRow {
     pub dir: String,
     pub page_count: i64,
     pub created_at: String,
+}
+
+/// 专辑统计行：album 行 + 曲目数 + 各模式 done 文件数（list_albums 进度列消费）。
+/// done 只统计 state=done 的 track_file 行；行缺失不计 done，总数按曲目行数。
+///
+/// @author mkc
+/// @date 2026-12-27 16:32:31
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumStat {
+    pub id: i64,
+    pub bvid: String,
+    pub title: String,
+    pub dir: String,
+    pub page_count: i64,
+    pub track_count: i64,
+    pub audio_done: i64,
+    pub video_done: i64,
+}
+
+/// 旧 settings.json 的反序列化结构：仅供 migrate_settings_json 导入使用。
+///
+/// @author mkc
+/// @date 2026-12-27 16:32:31
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SettingsFile {
+    cookie_path: Option<String>,
 }
 
 /// track 表整行。
@@ -726,6 +754,39 @@ impl Store {
         })
     }
 
+    /// 全部专辑的统计行（id 升序）：一条 SQL 聚合曲目数与音/视频 done 数。
+    ///
+    /// @return 统计列表，无专辑返回空 Vec
+    /// @author mkc
+    /// @date 2026-12-27 16:32:31
+    pub fn album_stats(&self) -> Result<Vec<AlbumStat>, String> {
+        let conn = self.lock();
+        let mut stmt = r(conn.prepare(
+            "SELECT a.id, a.bvid, a.title, a.dir, a.page_count,
+                    (SELECT COUNT(*) FROM track t WHERE t.album_id = a.id),
+                    (SELECT COUNT(*) FROM track_file f JOIN track t ON t.id = f.track_id
+                      WHERE t.album_id = a.id AND f.kind = 'audio' AND f.state = 'done'),
+                    (SELECT COUNT(*) FROM track_file f JOIN track t ON t.id = f.track_id
+                      WHERE t.album_id = a.id AND f.kind = 'video' AND f.state = 'done')
+             FROM album a ORDER BY a.id",
+        ))?;
+        let mut rows = r(stmt.query([]))?;
+        let mut out = Vec::new();
+        while let Some(row) = r(rows.next())? {
+            out.push(AlbumStat {
+                id: r(row.get(0))?,
+                bvid: r(row.get(1))?,
+                title: r(row.get(2))?,
+                dir: r(row.get(3))?,
+                page_count: r(row.get(4))?,
+                track_count: r(row.get(5))?,
+                audio_done: r(row.get(6))?,
+                video_done: r(row.get(7))?,
+            });
+        }
+        Ok(out)
+    }
+
     /// 列出某专辑的全部曲目及各自的 track_file 行，按页码升序。
     ///
     /// @param album_id 专辑 id
@@ -899,7 +960,7 @@ impl Store {
             Ok(t) => t,
             Err(_) => return Ok(false),
         };
-        let settings: Settings = match serde_json::from_str(&text) {
+        let settings: SettingsFile = match serde_json::from_str(&text) {
             Ok(s) => s,
             Err(_) => return Ok(false),
         };
@@ -1304,5 +1365,42 @@ mod tests {
         drop(store);
         cleanup_db(&db);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn album_stats_counts_tracks_and_done_by_kind() {
+        let path = tmp_db("album-stats");
+        let store = Store::open(&path).unwrap();
+        let album_id = store.upsert_album("BV1St", "统计", Path::new("D:/st"), 3).unwrap();
+        let pages = [
+            PageMeta { page: 1, part: "P1".into(), cid: 1, duration: 0.0 },
+            PageMeta { page: 2, part: "P2".into(), cid: 2, duration: 0.0 },
+            PageMeta { page: 3, part: "P3".into(), cid: 3, duration: 0.0 },
+        ];
+        store.upsert_tracks(album_id, &pages).unwrap();
+        let tracks = store.list_tracks(album_id).unwrap();
+        // 音频：1 done、2 pending（行存在）、3 无行——done 只数 done 行
+        store
+            .set_track_file(tracks[0].0.id, Kind::Audio, FileState::Done, Some(Path::new("D:/st/001.mp3")), None, None)
+            .unwrap();
+        store.ensure_track_file(tracks[1].0.id, Kind::Audio).unwrap();
+        // 视频：1、2 done
+        store
+            .set_track_file(tracks[0].0.id, Kind::Video, FileState::Done, Some(Path::new("D:/st/001.mp4")), None, Some(1080))
+            .unwrap();
+        store
+            .set_track_file(tracks[1].0.id, Kind::Video, FileState::Done, Some(Path::new("D:/st/002.mp4")), None, None)
+            .unwrap();
+        let stats = store.album_stats().unwrap();
+        assert_eq!(stats.len(), 1);
+        let s = &stats[0];
+        assert_eq!(s.id, album_id);
+        assert_eq!(s.track_count, 3);
+        assert_eq!(s.audio_done, 1);
+        assert_eq!(s.video_done, 2);
+        assert_eq!(s.bvid, "BV1St");
+        assert_eq!(s.page_count, 3);
+        drop(store);
+        cleanup_db(&path);
     }
 }
