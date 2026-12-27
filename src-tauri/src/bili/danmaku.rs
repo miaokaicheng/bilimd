@@ -32,6 +32,17 @@ pub fn xml_file_name(page: u32, part: &str) -> String {
     format!("{:03}-{}.xml", page, sanitize_xml_name(part))
 }
 
+/// 弹幕 ASS 落盘文件名：与媒体/XML 同前缀同段名，播放器按同名自动加载。
+///
+/// @param page 分P页码（1 起）
+/// @param part 分P段名（原始值，内部清洗）
+/// @return 文件名片段，如 `007-A_B.ass`
+/// @author mkc
+/// @date 2026-12-27 19:12:00
+pub fn ass_file_name(page: u32, part: &str) -> String {
+    format!("{:03}-{}.ass", page, sanitize_xml_name(part))
+}
+
 /// 单条弹幕的 XML 所需字段（protobuf DanmakuElem 子集）。
 ///
 /// @author mkc
@@ -378,6 +389,8 @@ mod tests {
         assert_eq!(xml_file_name(7, "A. "), "007-A.xml");
         assert_eq!(xml_file_name(100, "曲目"), "100-曲目.xml");
         assert_eq!(xml_file_name(1, ""), "001-.xml");
+        assert_eq!(ass_file_name(7, "A<>"), "007-A__.ass");
+        assert_eq!(ass_file_name(100, "曲目"), "100-曲目.ass");
     }
 
     #[test]

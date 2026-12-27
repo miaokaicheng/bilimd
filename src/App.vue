@@ -38,6 +38,8 @@ const video = ref(false);
 const videoHeight = ref<number | null>(null);
 /** 下载弹幕开关：仅视频模式生效，产物 XML 放在媒体文件旁 */
 const danmaku = ref(false);
+/** 导出 ASS 开关：弹幕勾选时生效，默认开启，与 XML 同名同目录另存 .ass */
+const danmakuAss = ref(true);
 /** 已配置的 cookies.txt 绝对路径；null 表示未选择（匿名） */
 const cookiePath = ref<string | null>(null);
 /** 登录态检测流程：idle=未检测（无 cookies 文件），checking=请求中 */
@@ -463,6 +465,7 @@ async function start() {
 			video.value ? 'video' : 'audio',
 			convertMp3.value && !video.value,
 			video.value && danmaku.value,
+			video.value && danmaku.value && danmakuAss.value,
 			video.value ? videoHeight.value : null,
 		);
 		await refresh();
@@ -484,6 +487,7 @@ function switchMode(v: boolean) {
 	if (!v) {
 		videoHeight.value = null;
 		danmaku.value = false;
+		danmakuAss.value = true;
 	}
 }
 
@@ -673,6 +677,10 @@ onBeforeUnmount(() => {
 					<label v-if="video" class="mp3" title="按分P抓取弹幕，存为 XML 放在媒体文件旁">
 						<input v-model="danmaku" type="checkbox" />
 						<span>下载弹幕</span>
+					</label>
+					<label v-if="video && danmaku" class="mp3" title="XML 之外另存同名 ASS，PotPlayer 等播放器自动加载">
+						<input v-model="danmakuAss" type="checkbox" />
+						<span>导出 ASS</span>
 					</label>
 					<div class="seg" role="group" aria-label="下载模式">
 						<button class="seg-btn" :class="{ active: !video }" @click="switchMode(false)">音频</button>

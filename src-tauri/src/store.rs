@@ -210,6 +210,8 @@ impl TaskState {
 pub struct TaskOpts {
     pub convert_mp3: bool,
     pub danmaku: bool,
+    /// 弹幕 XML 之外是否另存 ASS（仅 danmaku 为 true 时有意义）；旧 opts_json 缺字段按 false
+    pub danmaku_ass: bool,
     pub height: Option<u32>,
     pub cookies: Option<String>,
     pub album_title: String,
@@ -1106,8 +1108,7 @@ mod tests {
     }
 
     #[test]
-    fn task_roundtrip_and_reset() {
-        let path = tmp_db("task-roundtrip");
+    fn task_roundtrip_and_reset() {        let path = tmp_db("task-roundtrip");
         let store = Store::open(&path).unwrap();
         let album_id = store
             .upsert_album("BV1q", "q", Path::new("D:/q"), 1)
@@ -1118,6 +1119,7 @@ mod tests {
         let opts = TaskOpts {
             convert_mp3: true,
             danmaku: false,
+            danmaku_ass: true,
             height: Some(1080),
             cookies: Some("D:/cookies.txt".into()),
             album_title: "q".into(),
@@ -1129,6 +1131,7 @@ mod tests {
         assert_eq!(task.state, TaskState::Queued);
         assert_eq!(task.kind, Kind::Video);
         assert_eq!(task.opts.convert_mp3, true);
+        assert_eq!(task.opts.danmaku_ass, true);
         assert_eq!(task.opts.height, Some(1080));
         assert_eq!(task.opts.cookies.as_deref(), Some("D:/cookies.txt"));
         store.set_task_state(id, TaskState::Running, None).unwrap();
@@ -1146,6 +1149,18 @@ mod tests {
         assert_eq!(tasks[0].attempts, 1);
         drop(store);
         cleanup_db(&path);
+    }
+
+    /// 旧 opts_json 缺 danmakuAss 字段：serde default 兜底为 false，历史任务行可正常反序列化。
+    ///
+    /// @author mkc
+    /// @date 2026-12-27 19:12:00
+    #[test]
+    fn legacy_opts_json_defaults_danmaku_ass_false() {
+        let legacy = r#"{"convertMp3":true,"danmaku":true,"height":720,"cookies":null,"albumTitle":"旧","outDir":"D:/old"}"#;
+        let opts: TaskOpts = serde_json::from_str(legacy).unwrap();
+        assert!(opts.danmaku);
+        assert!(!opts.danmaku_ass);
     }
 
     #[test]

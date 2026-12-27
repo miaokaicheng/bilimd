@@ -1,3 +1,4 @@
+pub mod ass;
 pub mod client;
 pub mod danmaku;
 pub mod types;

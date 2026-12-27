@@ -125,10 +125,13 @@ export function listPages(bvid: string): Promise<PageInfo[]> {
  * @param kind       下载模式："audio" / "video"
  * @param convertMp3 下载成功后是否转码 mp3，默认 false
  * @param danmaku    是否抓弹幕（仅视频生效），默认 false
+ * @param danmakuAss 弹幕 XML 之外是否另存同名 ASS（弹幕未开时后端强制按 false），默认 false
  * @param height     视频画质上限（高度 px），null 为自动
  * @return 新任务 id 列表与对应曲目 id 列表（顺序一致）
  * @author mkc
  * @date 2026-12-27 16:43:56
+ * @update mkc
+ * @updateDate 2026-12-27 19:12:00
  */
 export function enqueue(
 	bvid: string,
@@ -138,9 +141,10 @@ export function enqueue(
 	kind: TrackKind,
 	convertMp3: boolean = false,
 	danmaku: boolean = false,
+	danmakuAss: boolean = false,
 	height: number | null = null,
 ): Promise<{ taskIds: number[]; trackIds: number[] }> {
-	return invoke('enqueue', { bvid, albumTitle, outDir, pages, kind, convertMp3, danmaku, height });
+	return invoke('enqueue', { bvid, albumTitle, outDir, pages, kind, convertMp3, danmaku, danmakuAss, height });
 }
 
 export function getSettings(): Promise<Settings> {

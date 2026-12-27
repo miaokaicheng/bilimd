@@ -138,24 +138,30 @@ pub async fn list_pages(state: State<'_, AppState>, bvid: String) -> Result<Vec<
 }
 
 /// 模式守卫（纯函数）：视频模式强制不转 mp3（mp4 无需转码，不信任前端残留开关）；
-/// 音频模式强制不抓弹幕（音频任务无弹幕抓取口径）；height 原样透传。
+/// 音频模式强制不抓弹幕（音频任务无弹幕抓取口径）；ASS 导出以弹幕为前提，
+/// 弹幕未开一律按 false；height 原样透传。
 ///
 /// @param kind 下载模式
 /// @param convert_mp3 前端请求的转码开关；None 视为 false
 /// @param danmaku 前端请求的弹幕开关；None 视为 false
+/// @param danmaku_ass 前端请求的 ASS 导出开关；None 视为 false；弹幕关闭时强制 false
 /// @param height 视频画质上限（高度 px），None 为自动
-/// @return (convert_mp3, danmaku, height) 守卫后的生效值
+/// @return (convert_mp3, danmaku, danmaku_ass, height) 守卫后的生效值
 /// @author mkc
 /// @date 2026-12-27 16:32:31
+/// @update mkc
+/// @updateDate 2026-12-27 19:12:00
 fn sanitize_opts(
     kind: Kind,
     convert_mp3: Option<bool>,
     danmaku: Option<bool>,
+    danmaku_ass: Option<bool>,
     height: Option<u32>,
-) -> (bool, bool, Option<u32>) {
+) -> (bool, bool, bool, Option<u32>) {
     let convert_mp3 = if kind == Kind::Video { false } else { convert_mp3.unwrap_or(false) };
     let danmaku = if kind == Kind::Video { danmaku.unwrap_or(false) } else { false };
-    (convert_mp3, danmaku, height)
+    let danmaku_ass = if danmaku { danmaku_ass.unwrap_or(false) } else { false };
+    (convert_mp3, danmaku, danmaku_ass, height)
 }
 
 /// 曲目关键字过滤（纯函数）：分段名按小写包含匹配，或页码十进制字符串包含匹配；
@@ -176,7 +182,8 @@ fn track_matches_keyword(part: &str, page: u32, keyword: Option<&str>) -> bool {
 }
 
 /// 重试选项重建（纯函数）：目录/专辑名取专辑行，cookies 取设置表当前值；
-/// convert_mp3/danmaku 未随文件行持久化，重试一律按普通下载；视频沿用该行的历史探测高度。
+/// convert_mp3/danmaku/danmaku_ass 未随文件行持久化，重试一律按普通下载（弹幕与 ASS 均不重放）；
+/// 视频沿用该行的历史探测高度。
 ///
 /// @param album 所属专辑行
 /// @param cookies 设置表里的 cookies 路径快照；未配置为 None
@@ -188,6 +195,8 @@ fn retry_opts(album: &AlbumRow, cookies: Option<String>, file: &TrackFileRow) ->
     TaskOpts {
         convert_mp3: false,
         danmaku: false,
+        // 弹幕/ASS 开关不随文件行持久化，重放一律按普通下载
+        danmaku_ass: false,
         height: if file.kind == Kind::Video { file.height } else { None },
         cookies,
         album_title: album.title.clone(),
@@ -218,6 +227,7 @@ fn cookie_path_from(store: &Store) -> Result<Option<String>, String> {
 /// @param kind 下载模式字符串："audio" / "video"
 /// @param convert_mp3 下载成功后是否转码 mp3；None 视为 false；视频模式下强制按 false 处理
 /// @param danmaku 下载成功后是否逐页抓取弹幕 XML；None 视为 false；弹幕仅视频模式
+/// @param danmaku_ass 弹幕抓取后是否另存同名 ASS；None 视为 false；弹幕未开时强制按 false 处理
 /// @param height 视频画质上限（高度像素），None 为自动；仅视频模式生效
 /// @return 新任务 id 列表与对应曲目 id 列表（一页一条，顺序一致）
 /// @throws String 未勾选任何分P、模式字符串非法、建档失败或页未落库
@@ -235,6 +245,8 @@ fn cookie_path_from(store: &Store) -> Result<Option<String>, String> {
 /// @updateDate 2026-12-27 16:32:31
 /// @update mkc
 /// @updateDate 2026-12-27 17:53:44
+/// @update mkc
+/// @updateDate 2026-12-27 19:12:00
 #[tauri::command]
 pub async fn enqueue(
     state: State<'_, AppState>,
@@ -245,19 +257,22 @@ pub async fn enqueue(
     kind: String,
     convert_mp3: Option<bool>,
     danmaku: Option<bool>,
+    danmaku_ass: Option<bool>,
     height: Option<u32>,
 ) -> Result<EnqueueResult, String> {
     if pages.is_empty() {
         return Err("至少勾选一个分P".into());
     }
     let kind = Kind::parse(&kind)?;
-    let (convert_mp3, danmaku, height) = sanitize_opts(kind, convert_mp3, danmaku, height);
+    let (convert_mp3, danmaku, danmaku_ass, height) =
+        sanitize_opts(kind, convert_mp3, danmaku, danmaku_ass, height);
     let cookies = cookie_path_from(&state.store)?;
     let dir = PathBuf::from(&out_dir);
     let album_id = upsert_album_from_pagelist(&state, &bvid, &album_title, &dir).await?;
     let opts = TaskOpts {
         convert_mp3,
         danmaku,
+        danmaku_ass,
         height,
         cookies,
         album_title,
@@ -507,25 +522,35 @@ mod tests {
 
     #[test]
     fn sanitize_video_forces_convert_off_keeps_danmaku() {
-        let (convert, danmaku, height) = sanitize_opts(Kind::Video, Some(true), Some(true), Some(720));
+        let (convert, danmaku, ass, height) = sanitize_opts(Kind::Video, Some(true), Some(true), Some(true), Some(720));
         assert_eq!(convert, false);
         assert_eq!(danmaku, true);
+        assert_eq!(ass, true);
         assert_eq!(height, Some(720));
     }
 
     #[test]
     fn sanitize_audio_forces_danmaku_off_keeps_convert() {
-        let (convert, danmaku, height) = sanitize_opts(Kind::Audio, Some(true), Some(true), None);
+        let (convert, danmaku, ass, height) = sanitize_opts(Kind::Audio, Some(true), Some(true), Some(true), None);
         assert_eq!(convert, true);
         assert_eq!(danmaku, false);
+        assert_eq!(ass, false, "弹幕关闭时 ASS 一并强制关闭");
         assert_eq!(height, None);
     }
 
     #[test]
     fn sanitize_none_flags_default_false() {
-        let (convert, danmaku, _) = sanitize_opts(Kind::Audio, None, None, Some(480));
+        let (convert, danmaku, ass, _) = sanitize_opts(Kind::Audio, None, None, None, Some(480));
         assert_eq!(convert, false);
         assert_eq!(danmaku, false);
+        assert_eq!(ass, false);
+    }
+
+    #[test]
+    fn sanitize_danmaku_off_forces_ass_off() {
+        let (_, danmaku, ass, _) = sanitize_opts(Kind::Video, None, Some(false), Some(true), None);
+        assert_eq!(danmaku, false);
+        assert_eq!(ass, false);
     }
 
     #[test]
@@ -570,6 +595,7 @@ mod tests {
         assert_eq!(opts.height, Some(720));
         assert_eq!(opts.convert_mp3, false);
         assert_eq!(opts.danmaku, false);
+        assert_eq!(opts.danmaku_ass, false);
 
         let audio_file = TrackFileRow { kind: Kind::Audio, height: Some(1080), ..video_file };
         let opts = retry_opts(&album, None, &audio_file);

@@ -12,8 +12,9 @@ use serde_json::Value;
 use tauri::Emitter;
 use tokio::sync::mpsc;
 
+use crate::bili::ass::build_ass;
 use crate::bili::client::BiliClient;
-use crate::bili::danmaku::{build_xml, xml_file_name};
+use crate::bili::danmaku::{ass_file_name, build_xml, xml_file_name};
 use crate::engine::archive::remove_archive_line;
 use crate::engine::args::{archive_file_name, DownloadJob};
 use crate::engine::post::{
@@ -483,7 +484,12 @@ impl Scheduler {
         }
         if result.is_ok() && video && row.opts.danmaku {
             result = match bili {
-                Some(c) => fetch_danmaku_page(c, &dir, page, &track.part, track.cid, track.duration, &cancel).await,
+                Some(c) => {
+                    // ASS 舞台基准按所选画质档推算 16:9；未限档按 1080p 基准（PotPlayer 会缩放适配）
+                    let ass_height = row.opts.height.unwrap_or(1080);
+                    let ass_width = ass_height * 16 / 9;
+                    fetch_danmaku_page(c, &dir, page, &track.part, track.cid, track.duration, row.opts.danmaku_ass, ass_width, ass_height, &cancel).await
+                }
                 None => Err("弹幕失败：弹幕客户端未就绪".to_string()),
             };
         }
@@ -682,9 +688,10 @@ async fn convert_page(
     Ok(())
 }
 
-/// 单页弹幕 XML 落盘（文件名口径见 danmaku::xml_file_name）：cid 直接取 track 行，
-/// 不再逐任务重拉 pagelist；分段扫描段数按 track 时长推算（时长缺失走兜底口径）。
-/// 本轮新建 XML 在写盘中断或写完后取消时回收，写盘前已存在的保留。
+/// 单页弹幕落盘（XML 必写、ASS 按开关，文件名口径见 danmaku::xml_file_name/ass_file_name）：
+/// cid 直接取 track 行，不再逐任务重拉 pagelist；分段扫描段数按 track 时长推算
+/// （时长缺失走兜底口径）。本轮新建的 XML/ASS 在写盘中断或写完后取消时回收，
+/// 写盘前已存在的保留。
 ///
 /// @param bili B 站客户端
 /// @param dir 专辑目录
@@ -692,12 +699,15 @@ async fn convert_page(
 /// @param part 分P段名（建文件名用）
 /// @param cid 弹幕接口 oid；0 表示建档时未拿到（接口旧数据缺字段）
 /// @param duration 分P时长（秒），决定弹幕分段扫描段数；≤0 走兜底口径
+/// @param danmaku_ass 是否在同名位置另写 ASS（PotPlayer 按同名自动加载）
+/// @param ass_width ASS 舞台基准宽（PlayResX）
+/// @param ass_height ASS 舞台基准高（PlayResY）
 /// @param cancel 取消标志位
 /// @return 抓取写盘成功 Ok(())；失败或取消返回 Err（弹幕文案）
 /// @author mkc
 /// @date 2026-12-27 16:20:00
 /// @update mkc
-/// @updateDate 2026-12-27 18:58:00
+/// @updateDate 2026-12-27 19:12:00
 async fn fetch_danmaku_page(
     bili: &BiliClient,
     dir: &Path,
@@ -705,6 +715,9 @@ async fn fetch_danmaku_page(
     part: &str,
     cid: u64,
     duration: f64,
+    danmaku_ass: bool,
+    ass_width: u32,
+    ass_height: u32,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     if cancel.load(Ordering::SeqCst) {
@@ -730,8 +743,27 @@ async fn fetch_danmaku_page(
         cleanup_partial(&file);
         return Err(format!("弹幕失败（{page}）：写入文件出错：{e}"));
     }
+    let mut cleanup_ass: Option<(PathBuf, bool)> = None;
+    if danmaku_ass {
+        let ass = build_ass(&elems, ass_width, ass_height);
+        let ass_file = dir.join(ass_file_name(page, part));
+        // ASS 同 XML 口径：本轮新建的半截文件失败/取消时回收，早前产物保留
+        let ass_pre_existing = ass_file.exists();
+        cleanup_ass = Some((ass_file.clone(), ass_pre_existing));
+        if let Err(e) = std::fs::write(&ass_file, ass.as_bytes()) {
+            if !ass_pre_existing {
+                std::fs::remove_file(&ass_file).ok();
+            }
+            return Err(format!("弹幕失败（{page}）：写入 ASS 文件出错：{e}"));
+        }
+    }
     if cancel.load(Ordering::SeqCst) {
         cleanup_partial(&file);
+        if let Some((f, pre_existing)) = &cleanup_ass {
+            if !pre_existing {
+                std::fs::remove_file(f).ok();
+            }
+        }
         return Err("已取消（弹幕阶段）".into());
     }
     Ok(())
@@ -1109,6 +1141,7 @@ mod tests {
         let opts = TaskOpts {
             convert_mp3: true,
             danmaku: false,
+            danmaku_ass: false,
             height: Some(1080),
             cookies: Some("D:/cookies.txt".into()),
             album_title: "opts专辑".into(),
