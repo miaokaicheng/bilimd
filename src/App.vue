@@ -147,8 +147,8 @@ const allChecked = computed(() => pages.value.length > 0 && checked.value.size =
 
 async function refresh() {
 	tasks.value = await listTasks();
-	// 分辨率映射按任务快照重建：下载路径回填的 pageHeights 与按需探测写回的 pageHeights 都在快照里
-	const hm = new Map<string, number>();
+	// 分辨率映射重建保留现有条目：按需探测结果不在后端快照里，直接重建会丢失；快照条目后写覆盖，以下载回填为准
+	const hm = new Map<string, number>(heightMap.value);
 	for (const t of tasks.value) {
 		for (const [p, h] of t.pageHeights) {
 			hm.set(hkey(t.bvid, p), h);
