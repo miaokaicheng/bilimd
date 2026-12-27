@@ -166,7 +166,7 @@ async function start() {
 	}
 	const dir = `${outRoot.value.replace(/\\+$/, '')}\\${sanitize(albumTitle.value)}`;
 	try {
-		await enqueue(probedBvid.value, albumTitle.value, dir, [...checked.value], pages.value.length > 1, convertMp3.value, video.value);
+		await enqueue(probedBvid.value, albumTitle.value, dir, [...checked.value], pages.value.length > 1, convertMp3.value && !video.value, video.value);
 		await refresh();
 	} catch (e) {
 		probeError.value = String(e);
@@ -316,7 +316,7 @@ onBeforeUnmount(() => {
 				<button class="btn-ghost" @click="pickCookies">选择…</button>
 				<button class="btn-ghost" :disabled="!cookiePath || loginState === 'checking'" @click="refreshLogin">检查登录</button>
 				<span v-if="loginState === 'checking'" class="login-badge">检测中…</span>
-				<span v-else-if="loginState === 'logged'" class="login-badge ok">已登录 {{ loginUname }}</span>
+				<span v-else-if="loginState === 'logged'" class="login-badge ok">已登录: {{ loginUname }}</span>
 				<span v-else-if="loginState === 'anon'" class="login-badge">未登录</span>
 				<span v-else-if="loginState === 'error'" class="login-badge fail">读取失败</span>
 			</div>
