@@ -46,11 +46,24 @@ const tasks = ref<TaskView[]>([]);
 const pageProgress = ref<Map<number, number>>(new Map());
 /** 任务 id → 当前正在下载的分P页码（来自进度事件的 page 字段） */
 const downloadingPage = ref<Map<number, number>>(new Map());
-/** 页码 → 产物实际视频高度（px），来自分辨率事件与任务快照合并 */
-const heightMap = ref<Map<number, number>>(new Map());
+/** 视频+页码 → 产物实际视频高度（px），来自分辨率事件与任务快照合并；按视频隔离避免不同 bvid 同页码互相覆盖 */
+const heightMap = ref<Map<string, number>>(new Map());
 /** 已发起过按需分辨率探测的跳过任务 id，防止每次刷新重复探测 */
 const probedTaskIds = new Set<number>();
 let unsubs: (() => void)[] = [];
+
+/**
+ * 分辨率映射的复合键：同一页码在不同视频下高度不同，只用页码会互相覆盖。
+ *
+ * @param bvid 视频 BV 号
+ * @param page 分P页码
+ * @return heightMap 使用的键字符串
+ * @author mkc
+ * @date 2026-12-27 14:13:24
+ */
+function hkey(bvid: string, page: number): string {
+	return `${bvid}:${page}`;
+}
 
 /**
  * 分P行内状态：按任务状态映射到每个勾选页，下载中任务的当前页附带百分比。
@@ -66,12 +79,14 @@ let unsubs: (() => void)[] = [];
  * @updateDate 2026-12-27 12:43:09
  * @update mkc
  * @updateDate 2026-12-27 14:11:22
+ * @update mkc
+ * @updateDate 2026-12-27 14:13:24
  */
 const pageStatus = computed(() => {
 	const m = new Map<number, { cls: string; text: string }>();
 	/** 已完成类状态附带实际分辨率后缀，如「已完成 · 720P」；未探到高度则不加 */
 	const withRes = (text: string, p: number) => {
-		const h = heightMap.value.get(p);
+		const h = heightMap.value.get(hkey(probedBvid.value, p));
 		return h != null ? `${text} · ${h}P` : text;
 	};
 	for (const t of tasks.value) {
@@ -133,10 +148,10 @@ const allChecked = computed(() => pages.value.length > 0 && checked.value.size =
 async function refresh() {
 	tasks.value = await listTasks();
 	// 分辨率映射按任务快照重建：下载路径回填的 pageHeights 与按需探测写回的 pageHeights 都在快照里
-	const hm = new Map<number, number>();
+	const hm = new Map<string, number>();
 	for (const t of tasks.value) {
 		for (const [p, h] of t.pageHeights) {
-			hm.set(p, h);
+			hm.set(hkey(t.bvid, p), h);
 		}
 	}
 	heightMap.value = hm;
@@ -148,7 +163,7 @@ async function refresh() {
 				.then((pairs) => {
 					t.pageHeights = pairs;
 					for (const [p, h] of pairs) {
-						heightMap.value.set(p, h);
+						heightMap.value.set(hkey(t.bvid, p), h);
 					}
 				})
 				.catch(() => {});
@@ -328,13 +343,15 @@ onMounted(async () => {
 	});
 	const u2 = await onQueueChanged(() => refresh());
 	const u3 = await onResolution((p) => {
-		for (const [page, h] of p.pageHeights) {
-			heightMap.value.set(page, h);
-		}
+		// 事件只带 taskId：先在当前任务列表解析出 bvid 再合并；任务不在列表时不合并，等下次 refresh 从快照重建
 		const t = tasks.value.find((x) => x.id === p.taskId);
-		if (t) {
-			t.pageHeights = p.pageHeights;
+		if (!t) {
+			return;
 		}
+		for (const [page, h] of p.pageHeights) {
+			heightMap.value.set(hkey(t.bvid, page), h);
+		}
+		t.pageHeights = p.pageHeights;
 	});
 	unsubs = [u1, u2, u3];
 	await refresh();
