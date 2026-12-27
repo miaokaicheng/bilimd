@@ -7,6 +7,8 @@ use serde::Serialize;
 use tauri::Emitter;
 use tokio::sync::mpsc;
 
+use crate::bili::client::BiliClient;
+use crate::bili::danmaku::{danmaku_plan, xml_file_name};
 use crate::engine::args::DownloadJob;
 use crate::engine::post::{collect_mp3_sources, convert_to_mp3, mp3_output_path};
 use crate::engine::runner::{run, EngineConfig, RunnerEvent};
@@ -33,6 +35,8 @@ pub enum TaskState {
 /// @updateDate 2026-12-27 11:53:10
 /// @update mkc
 /// @updateDate 2026-12-27 15:09:48
+/// @update mkc
+/// @updateDate 2026-12-27 17:49:40
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
@@ -47,6 +51,10 @@ pub struct Task {
     pub video: bool,
     /// 入队时从设置读取的 cookies 文件路径，随任务透传给引擎
     pub cookies: Option<PathBuf>,
+    /// 视频画质上限（高度像素），None 为自动；仅视频模式生效
+    pub height: Option<u32>,
+    /// 下载成功后是否逐页抓取弹幕 XML；仅视频模式生效
+    pub danmaku: bool,
     pub state: TaskState,
     pub percent: f64,
     pub speed_bps: Option<f64>,
@@ -121,8 +129,8 @@ impl Queue {
         Self::new(tx)
     }
 
-    /// 入队一个视频的分P下载：archive 已覆盖的页被剔除，全部覆盖且不开转码才直接 Skipped。
-    /// 全被 archive 覆盖但开了转码时仍走 Pending（下载阶段靠 archive 快速空跑，转码阶段补产物）。
+    /// 入队一个视频的分P下载：archive 已覆盖的页被剔除，全部覆盖且转码、弹幕都未开才直接 Skipped。
+    /// 全被 archive 覆盖但开了转码或弹幕时仍走 Pending（下载阶段靠 archive 快速空跑，后置阶段补产物）。
     ///
     /// @param bvid 视频号
     /// @param album_title 专辑名（同时是目录名的来源展示）
@@ -133,6 +141,8 @@ impl Queue {
     /// @param convert_mp3 下载成功后是否逐文件转码 mp3（spec §9，默认关）
     /// @param video true 走视频模式（DASH 合并 mp4），false 音频模式
     /// @param cookies cookies.txt 路径，None 不带；随任务透传给引擎
+    /// @param height 视频画质上限（高度像素），None 为自动；仅视频模式生效
+    /// @param danmaku 下载成功后是否逐页抓取弹幕 XML；仅视频模式生效
     /// @return 新任务 id（M1 恒为单任务）
     /// @author mkc
     /// @date 2026-12-27 11:21:05
@@ -142,6 +152,8 @@ impl Queue {
     /// @updateDate 2026-12-27 12:00:31
     /// @update mkc
     /// @updateDate 2026-12-27 15:09:48
+    /// @update mkc
+    /// @updateDate 2026-12-27 17:50:12
     pub fn enqueue(
         &self,
         bvid: &str,
@@ -153,6 +165,8 @@ impl Queue {
         convert_mp3: bool,
         video: bool,
         cookies: Option<PathBuf>,
+        height: Option<u32>,
+        danmaku: bool,
     ) -> Vec<i64> {
         let kept: Vec<u32> = pages
             .iter()
@@ -160,8 +174,8 @@ impl Queue {
             .filter(|p| !archived.contains(&(bvid.to_string(), *p)))
             .collect();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        // 转码开启时即使全部页已在 archive 也要派发任务：转码失败重试正是这种场景
-        let all_skipped = kept.is_empty() && !convert_mp3;
+        // 转码/弹幕开启时即使全部页已在 archive 也要派发任务：后置阶段失败重试正是这种场景
+        let all_skipped = kept.is_empty() && !convert_mp3 && !danmaku;
         let task = Task {
             id,
             bvid: bvid.to_string(),
@@ -172,6 +186,8 @@ impl Queue {
             convert_mp3,
             video,
             cookies,
+            height,
+            danmaku,
             state: if all_skipped { TaskState::Skipped } else { TaskState::Pending },
             percent: if all_skipped { 100.0 } else { 0.0 },
             speed_bps: None,
@@ -279,6 +295,7 @@ impl Queue {
 ///
 /// @param app 事件出口句柄
 /// @param q 任务队列共享句柄
+/// @param bili B 站客户端（弹幕抓取用，与 AppState 共用同一实例保闸门）
 /// @param rx 入队 id 通道接收端，所有权随协程移入
 /// @author mkc
 /// @date 2026-12-27 11:21:05
@@ -290,7 +307,14 @@ impl Queue {
 /// @updateDate 2026-12-27 12:36:35
 /// @update mkc
 /// @updateDate 2026-12-27 15:09:48
-pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::UnboundedReceiver<i64>) {
+/// @update mkc
+/// @updateDate 2026-12-27 17:51:26
+pub fn spawn_worker(
+    app: tauri::AppHandle,
+    q: Arc<Queue>,
+    bili: Arc<BiliClient>,
+    mut rx: mpsc::UnboundedReceiver<i64>,
+) {
     tauri::async_runtime::spawn(async move {
         while let Some(id) = rx.recv().await {
             // 取消标志先于状态迁移注册：cancel 看到 Downloading 时必然已能拿到标志位
@@ -313,6 +337,7 @@ pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::Unbounde
                 multi_part: task.multi_part,
                 video: task.video,
                 cookies: task.cookies.clone(),
+                height: task.height,
             };
             // 条目序号 → 页码映射依据：-I 选择器由 format_page_ranges 排序去重生成，
             // yt-dlp 按该顺序逐条访问，故 item N of M 即此处排序去重后 pages[N-1]。
@@ -356,10 +381,13 @@ pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::Unbounde
             if handle.await.is_err() {
                 result = Err("引擎任务异常终止".into());
             }
-            // 转码与下载共用同一 worker 循环（单进程不变量）：yt-dlp 退出后串行跑 ffmpeg。
-            // 取消标志位延后到转码结束再摘除，转码阶段的 cancel 仍能经标志位生效。
+            // 后置步骤与下载共用同一 worker 循环（单进程不变量）：yt-dlp 退出后串行执行。
+            // 转码（音频）与弹幕（视频）互斥：commands 层已保证视频模式不转码。
+            // 取消标志位延后到后置步骤结束再摘除，后置阶段的 cancel 仍能经标志位生效。
             if result.is_ok() && task.convert_mp3 {
                 result = convert_task_mp3(&app, &q, id, &task, &cancel).await;
+            } else if result.is_ok() && task.video && task.danmaku {
+                result = fetch_task_danmaku(&app, &q, &bili, id, &task, &cancel).await;
             }
             q.cancel_flags.lock().unwrap().remove(&id);
             if result.is_ok() {
@@ -430,6 +458,64 @@ async fn convert_task_mp3(
     Ok(())
 }
 
+/// 把本任务勾选页的弹幕 XML 逐页落到专辑目录（文件名口径见 danmaku::xml_file_name）。
+/// 先 pagelist 建 page→cid 映射（含段名，写文件名用），再按计划逐页抓取。
+/// 页与页之间查取消；写盘中断的半截文件当场删除，已完成页保留（与转码同纪律）。
+/// 任一步失败整体报错收尾，已下载媒体不动（失败语义与转码同口径）。
+/// 进度事件只重发当前 percent 不伪造数值，状态迁移仍走 emit_state。
+///
+/// @param app 事件出口句柄
+/// @param q 任务队列共享句柄（读当前任务快照的 percent）
+/// @param bili B 站客户端（pagelist 与弹幕接口共用 200ms 闸门）
+/// @param id 任务号
+/// @param task try_begin 时的任务快照（取 bvid、pages 与 out_dir）
+/// @param cancel 取消标志位；每页抓取前后各查一次，置位即清理并以取消收尾
+/// @return 全部页抓取写盘成功返回 Ok(())；失败或取消返回 Err（弹幕文案）
+/// @author mkc
+/// @date 2026-12-27 17:52:10
+async fn fetch_task_danmaku(
+    app: &tauri::AppHandle,
+    q: &Arc<Queue>,
+    bili: &Arc<BiliClient>,
+    id: i64,
+    task: &Task,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let pages_info = bili
+        .pagelist(&task.bvid)
+        .await
+        .map_err(|e| format!("弹幕失败：获取分P信息出错：{e}"))?;
+    let cid_map: HashMap<u32, u64> = pages_info.iter().map(|p| (p.page, p.cid)).collect();
+    let part_map: HashMap<u32, &str> =
+        pages_info.iter().map(|p| (p.page, p.part.as_str())).collect();
+    let plan = danmaku_plan(&task.pages, &cid_map)?;
+    for (page, cid) in plan {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("已取消（弹幕阶段）".into());
+        }
+        let xml = match bili.danmaku_xml(cid).await {
+            Ok(x) => x,
+            Err(e) => return Err(format!("弹幕失败（{page}）：{e}")),
+        };
+        let file = task
+            .out_dir
+            .join(xml_file_name(page, part_map.get(&page).copied().unwrap_or_default()));
+        if let Err(e) = std::fs::write(&file, xml.as_bytes()) {
+            std::fs::remove_file(&file).ok(); // 半截文件不留，重入队才会重新抓取
+            return Err(format!("弹幕失败（{page}）：写入文件出错：{e}"));
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err("已取消（弹幕阶段）".into());
+        }
+        let percent = q.get(id).percent;
+        let _ = app.emit(
+            "task://progress",
+            ProgressEvent { task_id: id, percent, speed_bps: None, eta_s: None, page: None },
+        );
+    }
+    Ok(())
+}
+
 /// 发 `task://state` 事件并顺带刷新队列视图。
 ///
 /// @param app 事件出口句柄
@@ -458,7 +544,7 @@ mod tests {
         for p in job_pages() {
             archived.insert(("BV1X".to_string(), p));
         }
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false, false, None);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false, false, None, None, false);
         assert_eq!(ids.len(), 1);
         let t = q.get(ids[0]);
         assert_eq!(t.state, TaskState::Skipped);
@@ -469,7 +555,7 @@ mod tests {
         let q = Queue::new_for_test();
         let mut archived = std::collections::HashSet::new();
         archived.insert(("BV1X".to_string(), 2u32));
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false, false, None);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false, false, None, None, false);
         let t = q.get(ids[0]);
         assert_eq!(t.pages, vec![1, 3]);
         assert_eq!(t.state, TaskState::Pending);
@@ -478,7 +564,7 @@ mod tests {
     #[test]
     fn cancel_pending_marks_failed_cancelled() {
         let q = Queue::new_for_test();
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, false, false, None);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, false, false, None, None, false);
         q.cancel(ids[0]);
         let t = q.get(ids[0]);
         assert_eq!(t.state, TaskState::Failed);
@@ -488,7 +574,7 @@ mod tests {
     #[test]
     fn try_begin_on_failed_task_returns_none() {
         let q = Queue::new_for_test();
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, false, false, None);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, false, false, None, None, false);
         q.cancel(ids[0]);
         assert!(q.try_begin(ids[0]).is_none());
         assert_eq!(q.get(ids[0]).state, TaskState::Failed);
@@ -497,8 +583,8 @@ mod tests {
     #[test]
     fn enqueue_carries_convert_mp3_flag() {
         let q = Queue::new_for_test();
-        let on = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, true, false, None);
-        let off = q.enqueue("BV1Y", "专辑", std::path::Path::new("D:\\tmp\\y"), &job_pages(), &Default::default(), true, false, false, None);
+        let on = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, true, false, None, None, false);
+        let off = q.enqueue("BV1Y", "专辑", std::path::Path::new("D:\\tmp\\y"), &job_pages(), &Default::default(), true, false, false, None, None, false);
         assert!(q.get(on[0]).convert_mp3);
         assert!(!q.get(off[0]).convert_mp3);
     }
@@ -511,7 +597,7 @@ mod tests {
         for p in job_pages() {
             archived.insert(("BV1X".to_string(), p));
         }
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, true, false, None);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, true, false, None, None, false);
         let t = q.get(ids[0]);
         assert_eq!(t.state, TaskState::Pending);
         assert_eq!(t.pages, job_pages());
@@ -525,7 +611,7 @@ mod tests {
         for p in job_pages() {
             archived.insert(("BV1X".to_string(), p));
         }
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false, false, None);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false, false, None, None, false);
         let t = q.get(ids[0]);
         assert_eq!(t.state, TaskState::Skipped);
         assert_eq!(t.percent, 100.0);
@@ -536,7 +622,7 @@ mod tests {
         let q = Queue::new_for_test();
         let ids = q.enqueue(
             "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
-            &Default::default(), true, false, true, Some(PathBuf::from("D:\\cookies.txt")),
+            &Default::default(), true, false, true, Some(PathBuf::from("D:\\cookies.txt")), None, false,
         );
         let t = q.get(ids[0]);
         assert!(t.video);
@@ -548,11 +634,52 @@ mod tests {
         let q = Queue::new_for_test();
         let ids = q.enqueue(
             "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
-            &Default::default(), false, false, true, None,
+            &Default::default(), false, false, true, None, None, false,
         );
         let json = serde_json::to_value(q.get(ids[0])).unwrap();
         assert_eq!(json["video"], serde_json::json!(true));
         assert!(json.get("cookies").is_some());
         assert_eq!(json["cookies"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn enqueue_carries_height_and_danmaku() {
+        let q = Queue::new_for_test();
+        let ids = q.enqueue(
+            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
+            &Default::default(), true, false, true, None, Some(1080), true,
+        );
+        let t = q.get(ids[0]);
+        assert_eq!(t.height, Some(1080));
+        assert!(t.danmaku);
+    }
+
+    #[test]
+    fn task_serializes_height_and_danmaku_camel_case() {
+        let q = Queue::new_for_test();
+        let ids = q.enqueue(
+            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
+            &Default::default(), false, false, true, None, Some(720), true,
+        );
+        let json = serde_json::to_value(q.get(ids[0])).unwrap();
+        assert_eq!(json["height"], serde_json::json!(720));
+        assert_eq!(json["danmaku"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn all_archived_with_danmaku_stays_pending_for_retry() {
+        // 弹幕抓取失败后重入队：archive 已覆盖全部页，若照旧 Skipped 则弹幕永远补不上
+        let q = Queue::new_for_test();
+        let mut archived = std::collections::HashSet::new();
+        for p in job_pages() {
+            archived.insert(("BV1X".to_string(), p));
+        }
+        let ids = q.enqueue(
+            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
+            &archived, true, false, true, None, None, true,
+        );
+        let t = q.get(ids[0]);
+        assert_eq!(t.state, TaskState::Pending);
+        assert_eq!(t.percent, 0.0);
     }
 }

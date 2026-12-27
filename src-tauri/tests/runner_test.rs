@@ -42,6 +42,8 @@ fn fake_cfg(script: &str) -> EngineConfig {
 /// @date 2026-12-27 11:09:30
 /// @update mkc
 /// @updateDate 2026-12-27 15:12:40
+/// @update mkc
+/// @updateDate 2026-12-27 17:57:12
 fn job_for(dir: &PathBuf) -> DownloadJob {
     DownloadJob {
         bvid: "BV1Zj411f7gF".into(),
@@ -51,6 +53,7 @@ fn job_for(dir: &PathBuf) -> DownloadJob {
         multi_part: false,
         video: false,
         cookies: None,
+        height: None,
     }
 }
 

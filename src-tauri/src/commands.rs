@@ -83,6 +83,8 @@ pub async fn list_pages(state: State<'_, AppState>, bvid: String) -> Result<Vec<
 /// @param multi_part 视频是否多分P（前端按探测到的总页数传，非勾选数）
 /// @param convert_mp3 下载成功后是否转码 mp3；None 视为 false；视频模式下强制按 false 处理
 /// @param video 是否视频模式（mp4）；None 视为 false；mp4 无需转码，此模式恒不转 mp3
+/// @param height 视频画质上限（高度像素），None 为自动；仅视频模式生效
+/// @param danmaku 下载成功后是否逐页抓取弹幕 XML；None 视为 false；弹幕仅视频模式
 /// @return 新任务 id 列表
 /// @throws String 未勾选任何分P
 /// @author mkc
@@ -93,6 +95,8 @@ pub async fn list_pages(state: State<'_, AppState>, bvid: String) -> Result<Vec<
 /// @updateDate 2026-12-27 15:11:26
 /// @update mkc
 /// @updateDate 2026-12-27 13:31:21
+/// @update mkc
+/// @updateDate 2026-12-27 17:53:44
 #[tauri::command]
 pub async fn enqueue(
     state: State<'_, AppState>,
@@ -103,6 +107,8 @@ pub async fn enqueue(
     multi_part: bool,
     convert_mp3: Option<bool>,
     video: Option<bool>,
+    height: Option<u32>,
+    danmaku: Option<bool>,
 ) -> Result<EnqueueResult, String> {
     if pages.is_empty() {
         return Err("至少勾选一个分P".into());
@@ -111,11 +117,13 @@ pub async fn enqueue(
     let video = video.unwrap_or(false);
     // mp4 无需转码：视频模式强制不转 mp3，不信任前端可能残留的转码开关
     let convert_mp3 = if video { false } else { convert_mp3.unwrap_or(false) };
+    // 弹幕仅视频模式：音频任务抓取口径不存在，强制关闭
+    let danmaku = if video { danmaku.unwrap_or(false) } else { false };
     let archived = read_archive_set(&dir.join(archive_file_name(video)));
     let cookies = settings::load().cookie_path.map(PathBuf::from);
     let ids = state.queue.enqueue(
         &bvid, &album_title, &dir, &pages, &archived, multi_part,
-        convert_mp3, video, cookies,
+        convert_mp3, video, cookies, height, danmaku,
     );
     Ok(EnqueueResult { task_ids: ids })
 }

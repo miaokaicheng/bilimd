@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 /// @date 2026-12-27 11:00:11
 /// @update mkc
 /// @updateDate 2026-12-27 15:05:12
+/// @update mkc
+/// @updateDate 2026-12-27 17:48:05
 #[derive(Debug, Clone)]
 pub struct DownloadJob {
     pub bvid: String,
@@ -20,6 +22,8 @@ pub struct DownloadJob {
     pub video: bool,
     /// Netscape cookies.txt 路径，透传 `--cookies`
     pub cookies: Option<PathBuf>,
+    /// 视频画质上限（高度像素），None 为自动；仅视频模式生效，音频分支忽略
+    pub height: Option<u32>,
 }
 
 /// 多分P标题 `专辑 pNN 曲名` 的拆分结果。
@@ -123,7 +127,8 @@ pub fn archive_file_name(video: bool) -> &'static str {
 }
 
 /// 装配与手工命令一致的 yt-dlp 参数序列（不含可执行文件本身）。
-/// 视频模式替换格式段为 DASH 合并并强制 mp4 容器；cookies 紧随格式组之后注入。
+/// 视频模式替换格式段为 DASH 合并并强制 mp4 容器；选档高度时格式串加
+/// `height<=N` 限制，登录态不足 yt-dlp 自动回退可用最高档。cookies 紧随格式组之后注入。
 /// archive 按模式分档：音频 `archive.txt`、视频 `archive_video.txt`，同分P两种产物互不跳过。
 ///
 /// @param job 下载任务输入
@@ -132,6 +137,8 @@ pub fn archive_file_name(video: bool) -> &'static str {
 /// @date 2026-12-27 11:00:11
 /// @update mkc
 /// @updateDate 2026-12-27 15:18:33
+/// @update mkc
+/// @updateDate 2026-12-27 17:48:05
 pub fn build_yt_dlp_args(job: &DownloadJob) -> Vec<String> {
     let archive = job.out_dir.join(archive_file_name(job.video));
     let output = if job.multi_part {
@@ -140,9 +147,13 @@ pub fn build_yt_dlp_args(job: &DownloadJob) -> Vec<String> {
         format!(r"{}\%(playlist_index)03d-%(title)s.%(ext)s", job.out_dir.display())
     };
     let mut args: Vec<String> = if job.video {
+        let format = match job.height {
+            Some(h) => format!("bv*[height<={h}]+ba/b[height<={h}]"),
+            None => "bv*+ba/b".to_string(),
+        };
         vec![
             "-f".into(),
-            "bv*+ba/b".into(),
+            format,
             "--merge-output-format".into(),
             "mp4".into(),
         ]
@@ -235,6 +246,7 @@ mod tests {
             multi_part: true,
             video: false,
             cookies: None,
+            height: None,
         };
         let args = build_yt_dlp_args(&job);
         let joined = args.join(" ");
@@ -256,6 +268,7 @@ mod tests {
             multi_part: false,
             video: false,
             cookies: None,
+            height: None,
         };
         let args = build_yt_dlp_args(&job);
         let joined = args.join(" ");
@@ -279,6 +292,7 @@ mod tests {
             multi_part: false,
             video,
             cookies,
+            height: None,
         }
     }
 
@@ -297,6 +311,31 @@ mod tests {
         assert!(!joined.contains("30280"));
         // 输出模板扩展名保持 %(ext)s，由容器参数解析成 mp4
         assert!(joined.contains(r"%(playlist_index)03d-%(title)s.%(ext)s"));
+    }
+
+    #[test]
+    fn video_height_caps_both_format_alternatives() {
+        let mut j = job(true, None);
+        j.height = Some(1080);
+        let joined = build_yt_dlp_args(&j).join(" ");
+        assert!(joined.contains("-f bv*[height<=1080]+ba/b[height<=1080] --merge-output-format mp4"));
+    }
+
+    #[test]
+    fn video_height_none_keeps_auto_format() {
+        // None 与旧行为逐字节一致
+        let joined = build_yt_dlp_args(&job(true, None)).join(" ");
+        assert!(joined.contains("-f bv*+ba/b"));
+        assert!(!joined.contains("height"));
+    }
+
+    #[test]
+    fn audio_mode_ignores_height() {
+        let mut j = job(false, None);
+        j.height = Some(720);
+        let joined = build_yt_dlp_args(&j).join(" ");
+        assert!(joined.contains("-f 30280/ba"));
+        assert!(!joined.contains("height"));
     }
 
     #[test]

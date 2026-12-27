@@ -201,6 +201,30 @@ impl BiliClient {
         })
     }
 
+    /// 抓取单页弹幕 XML（dm_list.so 接口）。响应不是统一 JSON 外层，
+    /// 而是 deflate 压缩的 XML 字节流，解压回退口径见 danmaku::decode_dm_body。
+    ///
+    /// @param cid 分 P 的 cid（接口 oid 参数）
+    /// @return 解码后的弹幕 XML 文本
+    /// @throws BiliError::Network 请求失败；BiliError::HttpStatus 非 200；BiliError::Parse 解压失败或响应体为空
+    /// @author mkc
+    /// @date 2026-12-27 17:46:33
+    pub async fn danmaku_xml(&self, cid: u64) -> Result<String, BiliError> {
+        let oid = cid.to_string();
+        let bytes = self
+            .get_bytes(
+                "https://api.bilibili.com/x/v1/dm_list.so",
+                &[("oid", oid.as_str()), ("type", "1")],
+                None,
+            )
+            .await?;
+        let xml = super::danmaku::decode_dm_body(&bytes).map_err(BiliError::Parse)?;
+        if xml.trim().is_empty() {
+            return Err(BiliError::Parse("弹幕响应为空".into()));
+        }
+        Ok(xml)
+    }
+
     /// 发起 GET 并返回原始 JSON 响应体，不做外层校验（交给 unwrap_envelope）。
     /// 200ms 串行闸门：锁 gate 后距上次请求不足间隔先补齐等待，再放行真正请求。
     ///
@@ -213,12 +237,34 @@ impl BiliClient {
     /// @date 2026-12-27 10:58:50
     /// @update mkc
     /// @updateDate 2026-12-27 15:07:36
+    /// @update mkc
+    /// @updateDate 2026-12-27 17:46:33
     async fn get(
         &self,
         url: &str,
         qs: &[(&str, &str)],
         cookie: Option<&str>,
     ) -> Result<serde_json::Value, BiliError> {
+        let bytes = self.get_bytes(url, qs, cookie).await?;
+        serde_json::from_slice(&bytes).map_err(|e| BiliError::Parse(e.to_string()))
+    }
+
+    /// 发起 GET 返回响应体原始字节，承载 200ms 串行闸门与状态码校验。
+    /// JSON 接口与弹幕二进制/压缩接口共用此出口。
+    ///
+    /// @param url 接口地址
+    /// @param qs 查询参数键值对
+    /// @param cookie 可选 Cookie 请求头，None 不带
+    /// @return 响应体字节
+    /// @throws BiliError::Network 请求或读体失败；BiliError::HttpStatus 非 200
+    /// @author mkc
+    /// @date 2026-12-27 17:46:33
+    async fn get_bytes(
+        &self,
+        url: &str,
+        qs: &[(&str, &str)],
+        cookie: Option<&str>,
+    ) -> Result<Vec<u8>, BiliError> {
         {
             // 串行闸门：距上次请求不足间隔就先补齐等待
             let mut last = self.gate.lock().await;
@@ -237,7 +283,7 @@ impl BiliClient {
         if status != reqwest::StatusCode::OK {
             return Err(BiliError::HttpStatus(status.as_u16()));
         }
-        Ok(resp.json().await?)
+        Ok(resp.bytes().await?.to_vec())
     }
 }
 

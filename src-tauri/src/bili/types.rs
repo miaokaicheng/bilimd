@@ -55,10 +55,15 @@ pub struct ProbeResult {
 ///
 /// @author mkc
 /// @date 2026-12-27 10:50:24
+/// @update mkc
+/// @updateDate 2026-12-27 17:45:10
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageInfo {
     pub page: u32,
     pub part: String,
     pub duration: f64,
+    /// 弹幕接口 oid；旧夹具 JSON 可能缺该字段，缺失按 0 处理
+    #[serde(default)]
+    pub cid: u64,
 }

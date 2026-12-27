@@ -1,4 +1,5 @@
 pub mod client;
+pub mod danmaku;
 pub mod types;
 
 use thiserror::Error;
