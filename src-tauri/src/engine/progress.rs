@@ -1,0 +1,119 @@
+//! yt-dlp 下载进度行解析。
+//!
+//! @author mkc
+//! @date 2026-12-27 11:04:06
+
+use regex::Regex;
+use std::sync::OnceLock;
+
+/// 单行进度解析出的三元组。
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // 消费点在 Task 6 runner
+pub struct DownloadProgress {
+    pub percent: f64,
+    pub speed_bps: Option<f64>,
+    pub eta_s: Option<u64>,
+}
+
+/// 进度行正则（编译一次，全局复用）。
+///
+/// @return 已编译的静态正则
+/// @author mkc
+/// @date 2026-12-27 11:04:06
+fn line_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^\[download\]\s+(?P<pct>[\d.]+)%\s+of\s+~?\s+\S+\s+at\s+(?P<speed>\S+)\s+ETA\s+(?P<eta>\S+)$",
+        )
+        .unwrap()
+    })
+}
+
+/// 解析 yt-dlp 单行进度（`[download] xx.x% of ... at ... ETA ...`）。
+///
+/// @param line stdout 按行切出的文本（已去尾部换行）
+/// @return 进度三元组；非进度行返回 None
+/// @author mkc
+/// @date 2026-12-27 11:04:06
+#[allow(dead_code)] // 消费点在 Task 6 runner
+pub fn parse_download_line(line: &str) -> Option<DownloadProgress> {
+    let cap = line_re().captures(line.trim_end())?;
+    Some(DownloadProgress {
+        percent: cap["pct"].parse().ok()?,
+        speed_bps: parse_rate(&cap["speed"]),
+        eta_s: parse_eta(&cap["eta"]),
+    })
+}
+
+/// 把 `512.00KiB/s` / `5.00MiB/s` / `1024.00B/s` 转成字节每秒。
+///
+/// @param s 速度原文（正则 speed 组）
+/// @return 字节每秒；单位不认识或数字畸形返回 None
+/// @author mkc
+/// @date 2026-12-27 11:04:06
+fn parse_rate(s: &str) -> Option<f64> {
+    let num_part = s.strip_suffix("/s")?;
+    let (num, unit) = if let Some(v) = num_part.strip_suffix("GiB") {
+        (v, 1073741824.0)
+    } else if let Some(v) = num_part.strip_suffix("MiB") {
+        (v, 1048576.0)
+    } else if let Some(v) = num_part.strip_suffix("KiB") {
+        (v, 1024.0)
+    } else if let Some(v) = num_part.strip_suffix("B") {
+        (v, 1.0)
+    } else {
+        return None;
+    };
+    num.trim().parse::<f64>().ok().map(|n| n * unit)
+}
+
+/// `00:25` → 25；`1:02:03` → 3723；`Unknown` → None。
+///
+/// @param s ETA 原文（正则 eta 组）
+/// @return 秒数；Unknown 或畸形返回 None
+/// @author mkc
+/// @date 2026-12-27 11:04:06
+fn parse_eta(s: &str) -> Option<u64> {
+    if s.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    let mut total = 0u64;
+    for seg in s.split(':') {
+        total = total * 60 + seg.parse::<u64>().ok()?;
+    }
+    Some(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tilde_estimate_line() {
+        let p = parse_download_line("[download]  42.3% of ~  12.34MiB at   512.00KiB/s ETA 00:25").unwrap();
+        assert!((p.percent - 42.3).abs() < 1e-9);
+        assert!((p.speed_bps.unwrap() - 512.0 * 1024.0).abs() < 1.0);
+        assert_eq!(p.eta_s, Some(25));
+    }
+
+    #[test]
+    fn parses_mebibyte_speed_and_zero_eta() {
+        let p = parse_download_line("[download] 100.0% of   123.45MiB at     5.00MiB/s ETA 00:00").unwrap();
+        assert!((p.percent - 100.0).abs() < 1e-9);
+        assert!((p.speed_bps.unwrap() - 5.0 * 1048576.0).abs() < 1.0);
+        assert_eq!(p.eta_s, Some(0));
+    }
+
+    #[test]
+    fn unknown_eta_is_none() {
+        let p = parse_download_line("[download]   3.1% of ~  20.00MiB at  1024.00B/s ETA Unknown").unwrap();
+        assert_eq!(p.eta_s, None);
+    }
+
+    #[test]
+    fn ignores_non_progress_lines() {
+        assert!(parse_download_line("[download] Destination: D:\\Music\\x.m4a").is_none());
+        assert!(parse_download_line("[info] writing language info").is_none());
+    }
+}
