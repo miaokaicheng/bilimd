@@ -20,7 +20,6 @@ pub fn archive_line(bvid: &str, page: u32) -> String {
 /// @return 已下载记录集合；畸形行静默跳过
 /// @author mkc
 /// @date 2026-12-27 11:00:11
-#[allow(dead_code)] // 消费点在 Task 7 任务预处理去重
 pub fn read_archive_set(path: &Path) -> HashSet<(String, u32)> {
     let mut set = HashSet::new();
     let Ok(content) = fs::read_to_string(path) else {

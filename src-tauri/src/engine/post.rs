@@ -16,7 +16,7 @@ use regex::Regex;
 use super::tools::{resolve_tool, tool_missing_hint};
 
 /// 视频产物扩展名集合（yt-dlp 合并输出与直下容器）。
-const VIDEO_EXTS: [&str; 5] = ["mp4", "mkv", "webm", "flv", "m4v"];
+pub const VIDEO_EXTS: [&str; 5] = ["mp4", "mkv", "webm", "flv", "m4v"];
 
 /// ffmpeg 可执行与前置参数：测试注入假脚本，生产默认 `ffmpeg` 无前缀。
 ///
@@ -207,6 +207,35 @@ pub async fn probe_video_height(file: &Path, cfg: &FfmpegConfig) -> Option<u32> 
     parse_video_height(&String::from_utf8_lossy(&done.stderr))
 }
 
+/// 按 `NNN-` 页前缀在目录内找第一个媒体文件：候选为扩展名在集合内的条目，按路径升序取最先；目录不可读或无命中返回 None。
+///
+/// @param dir 查找目录
+/// @param page 页码（前缀为零填充三位）
+/// @param exts 允许的扩展名集合（不含点，比对忽略大小写）
+/// @return 命中文件路径；未找到 None
+/// @author mkc
+/// @date 2026-12-27 16:00:32
+pub fn find_media_by_prefix(dir: &Path, page: u32, exts: &[&str]) -> Option<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|s| s.to_str())
+                .map(|ext| exts.iter().any(|x| x.eq_ignore_ascii_case(ext)))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    let prefix = format!("{page:03}-");
+    files.into_iter().find(|f| {
+        f.file_name().and_then(|s| s.to_str()).unwrap_or_default().starts_with(&prefix)
+    })
+}
+
 /// 收集本任务勾选页在专辑目录内的视频产物：文件名以 `NNN-` 页前缀开头且扩展名在视频容器集合内。
 /// 一页命中多个时按路径升序取第一个（重下产生的副本取最先落盘的稳定名）；目录不可读或页无产物跳过。
 ///
@@ -215,33 +244,15 @@ pub async fn probe_video_height(file: &Path, cfg: &FfmpegConfig) -> Option<u32> 
 /// @return (页码, 产物路径) 列表，按页码升序
 /// @author mkc
 /// @date 2026-12-27 14:06:58
+/// @update mkc
+/// @updateDate 2026-12-27 16:00:32
 pub fn collect_video_files(dir: &Path, pages: &[u32]) -> Vec<(u32, PathBuf)> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .and_then(|s| s.to_str())
-                .map(|ext| VIDEO_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
-                .unwrap_or(false)
-        })
-        .collect();
-    files.sort();
     let mut pages: Vec<u32> = pages.to_vec();
     pages.sort_unstable();
     pages.dedup();
     pages
         .into_iter()
-        .filter_map(|page| {
-            let prefix = format!("{page:03}-");
-            let hit = files.iter().find(|f| {
-                f.file_name().and_then(|s| s.to_str()).unwrap_or_default().starts_with(&prefix)
-            })?;
-            Some((page, hit.clone()))
-        })
+        .filter_map(|page| find_media_by_prefix(dir, page, &VIDEO_EXTS).map(|path| (page, path)))
         .collect()
 }
 
@@ -486,6 +497,28 @@ mod tests {
             (2, dir.join("002-x.flv")),
             (4, dir.join("004-z.m4v")),
         ]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn find_media_by_prefix_filters_ext_and_picks_first_sorted() {
+        let dir = std::env::temp_dir().join("bilimd-find-media-prefix");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("001-a.txt"), b"x").unwrap();
+        std::fs::write(dir.join("001-b.m4a"), b"x").unwrap();
+        std::fs::write(dir.join("001-c.mkv"), b"x").unwrap();
+        std::fs::write(dir.join("002-d.MP3"), b"x").unwrap();
+        std::fs::write(dir.join("010-e.m4a"), b"x").unwrap();
+        // 同名前缀多命中按文件名升序取第一；扩展名大小写不敏感
+        assert_eq!(find_media_by_prefix(&dir, 1, &["m4a"]), Some(dir.join("001-b.m4a")));
+        assert_eq!(find_media_by_prefix(&dir, 1, &["m4a", "mkv"]), Some(dir.join("001-b.m4a")));
+        assert_eq!(find_media_by_prefix(&dir, 2, &["mp3"]), Some(dir.join("002-d.MP3")));
+        assert_eq!(find_media_by_prefix(&dir, 10, &["m4a"]), Some(dir.join("010-e.m4a")));
+        // 扩展名不在集合 / 页码无命中 / 目录不存在均为 None
+        assert_eq!(find_media_by_prefix(&dir, 1, &["mp3"]), None);
+        assert_eq!(find_media_by_prefix(&dir, 3, &["m4a"]), None);
+        assert_eq!(find_media_by_prefix(&dir.join("no-such"), 1, &["m4a"]), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 

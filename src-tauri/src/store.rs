@@ -8,6 +8,9 @@ use std::sync::{Mutex, MutexGuard};
 use rusqlite::{params, Connection, Row};
 use serde::{Deserialize, Serialize};
 
+use crate::engine::archive::read_archive_set;
+use crate::engine::args::archive_file_name;
+use crate::engine::post::{find_media_by_prefix, VIDEO_EXTS};
 use crate::settings::Settings;
 
 /// 建库 schema：五条表 + 任务状态索引，全部 IF NOT EXISTS 保证 open 幂等。
@@ -64,6 +67,9 @@ CREATE TABLE IF NOT EXISTS settings (
 /// 任务列读取顺序统一入口，map_task_row 与各查询共用。
 const TASK_COLUMNS: &str =
     "id, track_id, kind, opts_json, state, progress, speed_bps, attempts, error";
+
+/// 音频产物扩展名集合：转码前 m4a / 转码后 mp3。
+const AUDIO_EXTS: [&str; 2] = ["m4a", "mp3"];
 
 /// 下载模式：音频 / 视频。
 ///
@@ -281,6 +287,18 @@ pub struct PageMeta {
     pub part: String,
     pub cid: u64,
     pub duration: f64,
+}
+
+/// 启动对账统计：扫描专辑数、回填 Done 的曲目文件数、产物缺失置 Failed 数。
+///
+/// @author mkc
+/// @date 2026-12-27 16:02:18
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconcileReport {
+    pub albums: usize,
+    pub backfilled_done: usize,
+    pub missing_marked_failed: usize,
 }
 
 /// 单连接存储网关：SQL 全走互斥锁后的短事务，worker 与命令层共用。
@@ -793,6 +811,46 @@ impl Store {
         fs::rename(json_path, &bak_path).map_err(|e| format!("改名旧设置文件失败：{e}"))?;
         Ok(true)
     }
+
+    /// 启动对账：逐专辑从目录内两份 archive 回填曲目产物终态。每曲目每模式：
+    /// archive 命中且产物在盘 → Done（写 file_path）；命中但文件缺失 → Failed("产物文件缺失")；未命中不动。
+    /// 可重复执行：同目录重跑结果一致；已探测的视频高度在改写时原样保留。
+    ///
+    /// @return 对账统计；任一查询或写入失败返回错误文案
+    /// @author mkc
+    /// @date 2026-12-27 16:02:18
+    pub fn reconcile(&self) -> Result<ReconcileReport, String> {
+        let mut report = ReconcileReport::default();
+        for album in self.list_albums()? {
+            report.albums += 1;
+            let dir = Path::new(&album.dir);
+            let audio_set = read_archive_set(&dir.join(archive_file_name(false)));
+            let video_set = read_archive_set(&dir.join(archive_file_name(true)));
+            let by_kind = [
+                (Kind::Audio, &audio_set, AUDIO_EXTS.as_slice()),
+                (Kind::Video, &video_set, VIDEO_EXTS.as_slice()),
+            ];
+            for (track, files) in self.list_tracks(album.id)? {
+                for (kind, set, exts) in by_kind {
+                    if !set.contains(&(album.bvid.clone(), track.page)) {
+                        continue;
+                    }
+                    let height = files.iter().find(|f| f.kind == kind).and_then(|f| f.height);
+                    match find_media_by_prefix(dir, track.page, exts) {
+                        Some(path) => {
+                            self.set_track_file(track.id, kind, FileState::Done, Some(&path), None, height)?;
+                            report.backfilled_done += 1;
+                        }
+                        None => {
+                            self.set_track_file(track.id, kind, FileState::Failed, None, Some("产物文件缺失"), height)?;
+                            report.missing_marked_failed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
 }
 
 #[cfg(test)]
@@ -960,5 +1018,126 @@ mod tests {
         assert_eq!(store.migrate_settings_json(&json_path).unwrap(), false);
         drop(store);
         cleanup_db(&path);
+    }
+
+    /// 每测试独立临时专辑目录（系统临时目录 + 测试名 + 纳秒随机后缀）。
+    ///
+    /// @param name 测试名，用于拼唯一路径
+    /// @return 已创建的目录路径
+    /// @author mkc
+    /// @date 2026-12-27 15:57:14
+    fn tmp_album_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let dir = std::env::temp_dir().join(format!("bilimd-reconcile-{name}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn reconcile_marks_hit_without_file_failed_then_backfills_done() {
+        let db = tmp_db("reconcile-backfill");
+        let dir = tmp_album_dir("backfill");
+        let store = Store::open(&db).unwrap();
+        let album_id = store.upsert_album("BV1Rc", "对账", &dir, 2).unwrap();
+        let pages = [
+            PageMeta { page: 1, part: "P1".into(), cid: 1, duration: 0.0 },
+            PageMeta { page: 2, part: "P2".into(), cid: 2, duration: 0.0 },
+        ];
+        store.upsert_tracks(album_id, &pages).unwrap();
+        // 两页音频均已在 archive，但只有 p2 的产物文件在盘上
+        fs::write(dir.join("archive.txt"), "bilibili BV1Rc_p1\nbilibili BV1Rc_p2\n").unwrap();
+        let p2_file = dir.join("002-第二P.m4a");
+        fs::write(&p2_file, b"fake").unwrap();
+        let report = store.reconcile().unwrap();
+        assert_eq!(report.albums, 1);
+        assert_eq!(report.backfilled_done, 1);
+        assert_eq!(report.missing_marked_failed, 1);
+        let tracks = store.list_tracks(album_id).unwrap();
+        let files1 = &tracks[0].1;
+        assert_eq!(files1.len(), 1);
+        assert_eq!(files1[0].kind, Kind::Audio);
+        assert_eq!(files1[0].state, FileState::Failed);
+        assert_eq!(files1[0].error.as_deref(), Some("产物文件缺失"));
+        let files2 = &tracks[1].1;
+        assert_eq!(files2[0].state, FileState::Done);
+        assert_eq!(files2[0].file_path.as_deref(), Some(p2_file.to_string_lossy().as_ref()));
+        // 补放 p1 产物后再对账：Failed 翻回 Done
+        fs::write(dir.join("001-第一P.mp3"), b"fake").unwrap();
+        let report2 = store.reconcile().unwrap();
+        assert_eq!(report2.backfilled_done, 2);
+        assert_eq!(report2.missing_marked_failed, 0);
+        let tracks = store.list_tracks(album_id).unwrap();
+        assert_eq!(tracks[0].1[0].state, FileState::Done);
+        assert_eq!(
+            tracks[0].1[0].file_path.as_deref(),
+            Some(dir.join("001-第一P.mp3").to_string_lossy().as_ref())
+        );
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reconcile_splits_audio_video_archives_and_leaves_miss_pending() {
+        let db = tmp_db("reconcile-split");
+        let dir = tmp_album_dir("split");
+        let store = Store::open(&db).unwrap();
+        let album_id = store.upsert_album("BV1Sp", "分档", &dir, 1).unwrap();
+        let pages = [PageMeta { page: 1, part: "P1".into(), cid: 1, duration: 0.0 }];
+        store.upsert_tracks(album_id, &pages).unwrap();
+        let track_id = store.list_tracks(album_id).unwrap()[0].0.id;
+        store.ensure_track_file(track_id, Kind::Audio).unwrap();
+        store.ensure_track_file(track_id, Kind::Video).unwrap();
+        // 档文件都不存在：全部保持 pending、零计数
+        let report = store.reconcile().unwrap();
+        assert_eq!((report.albums, report.backfilled_done, report.missing_marked_failed), (1, 0, 0));
+        // 仅视频档命中且产物在盘：video Done，audio 仍 Pending
+        fs::write(dir.join("archive_video.txt"), "bilibili BV1Sp_p1\n").unwrap();
+        fs::write(dir.join("001-x.mp4"), b"fake").unwrap();
+        let report = store.reconcile().unwrap();
+        assert_eq!(report.backfilled_done, 1);
+        let files = store.get_track_files(track_id).unwrap();
+        let audio = files.iter().find(|f| f.kind == Kind::Audio).unwrap();
+        let video = files.iter().find(|f| f.kind == Kind::Video).unwrap();
+        assert_eq!(audio.state, FileState::Pending);
+        assert_eq!(video.state, FileState::Done);
+        assert_eq!(video.file_path.as_deref(), Some(dir.join("001-x.mp4").to_string_lossy().as_ref()));
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reconcile_keeps_existing_video_height() {
+        let db = tmp_db("reconcile-height");
+        let dir = tmp_album_dir("height");
+        let store = Store::open(&db).unwrap();
+        let album_id = store.upsert_album("BV1Ht", "档位", &dir, 1).unwrap();
+        let pages = [PageMeta { page: 1, part: "P1".into(), cid: 1, duration: 0.0 }];
+        store.upsert_tracks(album_id, &pages).unwrap();
+        let track_id = store.list_tracks(album_id).unwrap()[0].0.id;
+        let video_file = dir.join("001-h.mp4");
+        store
+            .set_track_file(track_id, Kind::Video, FileState::Done, Some(&video_file), None, Some(720))
+            .unwrap();
+        fs::write(dir.join("archive_video.txt"), "bilibili BV1Ht_p1\n").unwrap();
+        // 产物被手动删除：置 failed 但保留已探测高度
+        let report = store.reconcile().unwrap();
+        assert_eq!(report.missing_marked_failed, 1);
+        let files = store.get_track_files(track_id).unwrap();
+        assert_eq!(files[0].state, FileState::Failed);
+        assert_eq!(files[0].height, Some(720));
+        // 产物恢复：回填 done 后高度仍在
+        fs::write(&video_file, b"fake").unwrap();
+        store.reconcile().unwrap();
+        let files = store.get_track_files(track_id).unwrap();
+        assert_eq!(files[0].state, FileState::Done);
+        assert_eq!(files[0].height, Some(720));
+        drop(store);
+        cleanup_db(&db);
+        fs::remove_dir_all(&dir).ok();
     }
 }
