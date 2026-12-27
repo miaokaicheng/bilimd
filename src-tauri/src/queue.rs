@@ -48,9 +48,13 @@ pub struct Task {
 }
 
 /// `task://progress` 事件载荷。
+/// `page` 为当前进度所属分P页码：由事件流中的条目序号映射而来，后端不落地页级状态，
+/// 前端据 progress/state 事件自行推导每页显示；终态仍以 `task://state` 为准。
 ///
 /// @author mkc
 /// @date 2026-12-27 11:21:05
+/// @update mkc
+/// @updateDate 2026-12-27 12:36:35
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProgressEvent {
@@ -58,6 +62,7 @@ struct ProgressEvent {
     percent: f64,
     speed_bps: Option<f64>,
     eta_s: Option<u64>,
+    page: Option<u32>,
 }
 
 /// `task://state` 事件载荷。
@@ -267,6 +272,8 @@ impl Queue {
 /// @updateDate 2026-12-27 11:25:25
 /// @update mkc
 /// @updateDate 2026-12-27 11:53:10
+/// @update mkc
+/// @updateDate 2026-12-27 12:36:35
 pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::UnboundedReceiver<i64>) {
     tauri::async_runtime::spawn(async move {
         while let Some(id) = rx.recv().await {
@@ -289,6 +296,11 @@ pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::Unbounde
                 album_title: task.album_title.clone(),
                 multi_part: task.multi_part,
             };
+            // 条目序号 → 页码映射依据：-I 选择器由 format_page_ranges 排序去重生成，
+            // yt-dlp 按该顺序逐条访问，故 item N of M 即此处排序去重后 pages[N-1]。
+            let mut ordered_pages = task.pages.clone();
+            ordered_pages.sort_unstable();
+            ordered_pages.dedup();
             // run 的入参按引用消费，借用不能跨 tokio::spawn 的 'static 边界，
             // 故 job/cfg/cancel/tx 全部 move 进子协程内部再取引用；本地留一份 cancel 供转码阶段查取消
             let cfg = EngineConfig::default();
@@ -299,8 +311,12 @@ pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::Unbounde
             let mut result = Ok(());
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
-                    RunnerEvent::Progress { progress, .. } => {
+                    RunnerEvent::Progress { progress, item, .. } => {
                         q.set_progress(id, progress.percent, progress.speed_bps);
+                        // 条目序号 1 起，越界（选择器为 * 等非常规展开）时不映射页码
+                        let page = item
+                            .filter(|(n, _)| *n >= 1)
+                            .and_then(|(n, _)| ordered_pages.get((n - 1) as usize).copied());
                         let _ = app.emit(
                             "task://progress",
                             ProgressEvent {
@@ -308,6 +324,7 @@ pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::Unbounde
                                 percent: progress.percent,
                                 speed_bps: progress.speed_bps,
                                 eta_s: progress.eta_s,
+                                page,
                             },
                         );
                     }
@@ -389,7 +406,7 @@ async fn convert_task_mp3(
         let percent = q.get(id).percent;
         let _ = app.emit(
             "task://progress",
-            ProgressEvent { task_id: id, percent, speed_bps: None, eta_s: None },
+            ProgressEvent { task_id: id, percent, speed_bps: None, eta_s: None, page: None },
         );
     }
     Ok(())

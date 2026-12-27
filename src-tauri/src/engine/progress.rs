@@ -47,6 +47,21 @@ pub fn parse_download_line(line: &str) -> Option<DownloadProgress> {
     })
 }
 
+/// 解析分P条目切换行（`[download] Downloading item N of M`）。
+///
+/// @param line stdout 按行切出的文本（已去尾部换行）
+/// @return (当前条目序号, 总条目数)，均为 1 起；非条目行返回 None
+/// @author mkc
+/// @date 2026-12-27 12:36:35
+pub fn parse_playlist_item(line: &str) -> Option<(u32, u32)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^\[download\]\s+Downloading\s+item\s+(\d+)\s+of\s+(\d+)\s*$").unwrap()
+    });
+    let cap = re.captures(line.trim_end())?;
+    Some((cap[1].parse().ok()?, cap[2].parse().ok()?))
+}
+
 /// 把 `512.00KiB/s` / `5.00MiB/s` / `1024.00B/s` 转成字节每秒。
 ///
 /// @param s 速度原文（正则 speed 组）
@@ -116,5 +131,23 @@ mod tests {
     fn ignores_non_progress_lines() {
         assert!(parse_download_line("[download] Destination: D:\\Music\\x.m4a").is_none());
         assert!(parse_download_line("[info] writing language info").is_none());
+    }
+
+    #[test]
+    fn parses_playlist_item_line() {
+        assert_eq!(parse_playlist_item("[download] Downloading item 3 of 79"), Some((3, 79)));
+        assert_eq!(parse_playlist_item("[download] Downloading item 1 of 1"), Some((1, 1)));
+    }
+
+    #[test]
+    fn parses_playlist_item_weird_spacing() {
+        assert_eq!(parse_playlist_item("[download]  Downloading   item  12  of  300 "), Some((12, 300)));
+    }
+
+    #[test]
+    fn playlist_item_rejects_other_lines() {
+        assert!(parse_playlist_item("[download]  42.3% of ~  12.34MiB at   512.00KiB/s ETA 00:25").is_none());
+        assert!(parse_playlist_item("[download] Destination: D:\\Music\\x.m4a").is_none());
+        assert!(parse_playlist_item("[download] Downloading item abc of 79").is_none());
     }
 }

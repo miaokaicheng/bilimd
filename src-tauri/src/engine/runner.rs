@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::args::{build_yt_dlp_args, DownloadJob};
-use super::progress::{parse_download_line, DownloadProgress};
+use super::progress::{parse_download_line, parse_playlist_item, DownloadProgress};
 
 /// 引擎可执行与前置参数：测试注入假脚本，生产默认 `yt-dlp` 无前缀。
 ///
@@ -36,11 +36,14 @@ impl Default for EngineConfig {
 }
 
 /// 运行器推给队列的事件：进度更新或任务收尾。
+/// `item` 为最近一次 `Downloading item N of M` 解析结果，随进度事件透传给队列做页码映射。
 ///
 /// @author mkc
 /// @date 2026-12-27 11:11:40
+/// @update mkc
+/// @updateDate 2026-12-27 12:36:35
 pub enum RunnerEvent {
-    Progress { task_id: i64, progress: DownloadProgress },
+    Progress { task_id: i64, progress: DownloadProgress, item: Option<(u32, u32)> },
     Finished { task_id: i64, result: Result<(), String> },
 }
 
@@ -62,6 +65,8 @@ pub enum RunnerEvent {
 /// @updateDate 2026-12-27 11:16:11
 /// @update mkc
 /// @updateDate 2026-12-27 11:44:32
+/// @update mkc
+/// @updateDate 2026-12-27 12:36:35
 pub async fn run(
     task_id: i64,
     job: &DownloadJob,
@@ -95,6 +100,8 @@ pub async fn run(
     let mut reader = BufReader::new(stdout);
     // 字节级读行 + lossy 解码：残留非 UTF-8 字节只污染当行，不再让整任务以读流出错收尾
     let mut buf: Vec<u8> = Vec::new();
+    // 条目行先于进度行出现，记住最近一条供后续进度行携带
+    let mut current_item: Option<(u32, u32)> = None;
     // 取消轮询用 interval 而非每轮重建 sleep：进度行密集时 sleep 分支永远轮不到，取消延迟无上界
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
     let finish = loop {
@@ -105,8 +112,11 @@ pub async fn run(
                     let decoded = String::from_utf8_lossy(&buf).into_owned();
                     buf.clear();
                     let line = decoded.strip_suffix('\r').unwrap_or(&decoded);
+                    if let Some(item) = parse_playlist_item(line) {
+                        current_item = Some(item);
+                    }
                     if let Some(p) = parse_download_line(line) {
-                        let _ = tx.send(RunnerEvent::Progress { task_id, progress: p });
+                        let _ = tx.send(RunnerEvent::Progress { task_id, progress: p, item: current_item });
                     }
                 }
                 Err(_) => break None,
