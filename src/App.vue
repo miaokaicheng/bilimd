@@ -34,27 +34,33 @@ let unsubs: (() => void)[] = [];
 
 /**
  * 分P行内状态：按任务状态映射到每个勾选页，下载中任务的当前页附带百分比。
- * 下载中任务按页码升序推导：活跃页之前的页已下完归为已完成，之后仍为等待；
- * 未收到进度事件（活跃页未知）时全部按等待展示。
+ * 下载中任务按页码数值比较推导：活跃页之前的页已下完归为已完成，之后仍为等待；
+ * 未收到进度事件（活跃页未知）时全部按等待展示；单页任务收不到分P进度事件，
+ * 回退把该唯一页视为活跃页，百分比取任务整体进度。
  * 页级状态由事件流推导，后端不单独存储页面状态。
  *
  * @return 页码 → { 行底色类, 右侧状态文案 }；无任务覆盖的页码不在表内
  * @author mkc
  * @date 2026-12-27 12:36:35
  * @update mkc
- * @updateDate 2026-12-27 16:05:00
+ * @updateDate 2026-12-27 12:43:09
  */
 const pageStatus = computed(() => {
 	const m = new Map<number, { cls: string; text: string }>();
 	for (const t of tasks.value) {
-		const active = downloadingPage.value.get(t.id);
-		// 后端保证任务页码升序，与下载序列一致，故按数值比较即为先后关系
+		let active = downloadingPage.value.get(t.id);
+		// 单P任务 yt-dlp 不发 "Downloading item" 事件，活跃页未知时回退为该唯一页
+		const singleFallback = active == null && t.state === 'downloading' && t.pages.length === 1;
+		if (singleFallback) {
+			active = t.pages[0];
+		}
+		// 行状态按页码数值比较得出，与数组存储顺序无关
 		for (const p of t.pages) {
 			if (t.state === 'downloading') {
 				if (active != null && p < active) {
 					m.set(p, { cls: 'st-done', text: '已完成' });
 				} else if (p === active) {
-					const pct = pageProgress.value.get(p);
+					const pct = singleFallback ? t.percent : pageProgress.value.get(p);
 					m.set(p, { cls: 'st-downloading', text: pct != null ? `下载中 ${pct.toFixed(0)}%` : '下载中' });
 				} else {
 					m.set(p, { cls: 'st-queued', text: '等待' });
@@ -99,11 +105,24 @@ const allChecked = computed(() => pages.value.length > 0 && checked.value.size =
 
 async function refresh() {
 	tasks.value = await listTasks();
-	// 任务离开下载中（完成/失败/取消或已删除）时清掉活跃页记录，避免状态推导用到过期页码
-	for (const [id, page] of downloadingPage.value) {
+	// 任务离开下载中（完成/失败/取消或已删除）时清掉活跃页与页级进度记录，避免状态推导用到过期页码
+	const stillDownloading = new Set<number>();
+	for (const t of tasks.value) {
+		if (t.state === 'downloading') {
+			for (const p of t.pages) {
+				stillDownloading.add(p);
+			}
+		}
+	}
+	for (const id of downloadingPage.value.keys()) {
 		const t = tasks.value.find((x) => x.id === id);
-		if (!t || t.state !== 'downloading' || page == null) {
+		if (!t || t.state !== 'downloading') {
 			downloadingPage.value.delete(id);
+		}
+	}
+	for (const page of pageProgress.value.keys()) {
+		if (!stillDownloading.has(page)) {
+			pageProgress.value.delete(page);
 		}
 	}
 }
