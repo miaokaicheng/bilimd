@@ -106,7 +106,7 @@ D:\Music\<专辑>\NNN-曲名.m4a|mp4 + archive*.txt + %APPDATA% 下 bilimd.db
 ## 开发
 
 ```bash
-cd src-tauri && cargo test    # 115 个测试（参数装配/输出解析/队列状态机/SQLite 存储/cookies解析等）
+cd src-tauri && cargo test    # 131 个测试（参数装配/输出解析/队列状态机/SQLite 存储/cookies与弹幕协议解码/ASS 生成等）
 pnpm build                    # vue-tsc 类型检查 + 前端构建
 ```
 
@@ -122,6 +122,9 @@ pnpm build                    # vue-tsc 类型检查 + 前端构建
 
 **Q：重跑一个已下过的分P没反应？**
 archive 命中直接跳过（显示 已下载），这是去重设计；想换档位重下需删对应 archive 行与文件。
+
+**Q：弹幕怎么在 PotPlayer 里显示？**
+勾选「下载弹幕」+「导出 ASS」后，同目录会生成与视频同名的 `.ass`，PotPlayer 自动加载即飘弹幕；`.xml` 是通用存档格式（弹弹play 等可用）。若需单独转换，仓库内 `bili/ass.rs` 的映射规则可参考。
 
 **Q：提示 412 / 被风控？**
 提高 cookies 质量或稍候重试；工具已内置串行限速与自动重试。
@@ -139,6 +142,6 @@ archive 命中直接跳过（显示 已下载），这是去重设计；想换�
 
 ## 路线图
 
-- **M2**（已完成）：SQLite 持久化、按曲目级任务状态与重试、设置页
-- **M3**：媒体库浏览、音频标签写入（title/artist/album/封面）
+- **M2**（已完成，v0.2.0）：SQLite 持久化、track 级任务与重试、重启续队、断点续传、弹幕/ASS
+- **M3**（进行中）：媒体库完整版（搜索/筛选/批量操作）、音频标签写入（title/artist/album/track/年份/封面，lofty）
 - **M4**：收藏夹/UP主/合集多来源入口、安装包随包携带引擎
