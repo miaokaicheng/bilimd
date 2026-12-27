@@ -7,6 +7,8 @@ use std::sync::OnceLock;
 ///
 /// @author mkc
 /// @date 2026-12-27 11:00:11
+/// @update mkc
+/// @updateDate 2026-12-27 15:05:12
 #[derive(Debug, Clone)]
 pub struct DownloadJob {
     pub bvid: String,
@@ -14,6 +16,10 @@ pub struct DownloadJob {
     pub out_dir: PathBuf,
     pub album_title: String,
     pub multi_part: bool,
+    /// true 走 DASH 视频合并 mp4，false 维持音频 m4a
+    pub video: bool,
+    /// Netscape cookies.txt 路径，透传 `--cookies`
+    pub cookies: Option<PathBuf>,
 }
 
 /// 多分P标题 `专辑 pNN 曲名` 的拆分结果。
@@ -102,23 +108,54 @@ fn push_range(out: &mut String, start: u32, end: u32) {
     }
 }
 
+/// 模式对应的 archive 文件名：入队过滤与 yt-dlp `--download-archive` 共用同一口径。
+///
+/// @param video 是否视频模式
+/// @return 音频 `archive.txt`，视频 `archive_video.txt`
+/// @author mkc
+/// @date 2026-12-27 15:18:33
+pub fn archive_file_name(video: bool) -> &'static str {
+    if video {
+        "archive_video.txt"
+    } else {
+        "archive.txt"
+    }
+}
+
 /// 装配与手工命令一致的 yt-dlp 参数序列（不含可执行文件本身）。
+/// 视频模式替换格式段为 DASH 合并并强制 mp4 容器；cookies 紧随格式组之后注入。
+/// archive 按模式分档：音频 `archive.txt`、视频 `archive_video.txt`，同分P两种产物互不跳过。
 ///
 /// @param job 下载任务输入
-/// @return 参数列表；archive 恒为 `<out_dir>\archive.txt`
+/// @return 参数列表；archive 为 `<out_dir>\<模式对应文件名>`
 /// @author mkc
 /// @date 2026-12-27 11:00:11
+/// @update mkc
+/// @updateDate 2026-12-27 15:18:33
 pub fn build_yt_dlp_args(job: &DownloadJob) -> Vec<String> {
-    let archive = job.out_dir.join("archive.txt");
+    let archive = job.out_dir.join(archive_file_name(job.video));
     let output = if job.multi_part {
         format!(r"{}\%(playlist_index)03d-%(song)s.%(ext)s", job.out_dir.display())
     } else {
         format!(r"{}\%(playlist_index)03d-%(title)s.%(ext)s", job.out_dir.display())
     };
-    let mut args: Vec<String> = vec![
-        "-f".into(),
-        "30280/ba".into(),
-    ];
+    let mut args: Vec<String> = if job.video {
+        vec![
+            "-f".into(),
+            "bv*+ba/b".into(),
+            "--merge-output-format".into(),
+            "mp4".into(),
+        ]
+    } else {
+        vec![
+            "-f".into(),
+            "30280/ba".into(),
+        ]
+    };
+    if let Some(cookies) = &job.cookies {
+        args.push("--cookies".into());
+        args.push(cookies.display().to_string());
+    }
     if job.multi_part {
         args.push("--parse-metadata".into());
         args.push(r"title:(?P<album>.+) p(?P<num>\d+) (?P<song>.+)".into());
@@ -196,6 +233,8 @@ mod tests {
             out_dir: "D:\\Music\\夏日歌单".into(),
             album_title: "夏日歌单".into(),
             multi_part: true,
+            video: false,
+            cookies: None,
         };
         let args = build_yt_dlp_args(&job);
         let joined = args.join(" ");
@@ -215,10 +254,78 @@ mod tests {
             out_dir: "D:\\Music\\单曲".into(),
             album_title: "单曲".into(),
             multi_part: false,
+            video: false,
+            cookies: None,
         };
         let args = build_yt_dlp_args(&job);
         let joined = args.join(" ");
         assert!(!joined.contains("--parse-metadata"));
         assert!(joined.contains(r"%(playlist_index)03d-%(title)s.%(ext)s"));
+    }
+
+    /// 组装一个最小 DownloadJob（测试用）。
+    ///
+    /// @param video 是否视频模式
+    /// @param cookies cookies 文件路径，None 不带
+    /// @return DownloadJob
+    /// @author mkc
+    /// @date 2026-12-27 15:05:12
+    fn job(video: bool, cookies: Option<PathBuf>) -> DownloadJob {
+        DownloadJob {
+            bvid: "BV1Zj411f7gF".into(),
+            pages: vec![1, 2],
+            out_dir: "D:\\Music\\x".into(),
+            album_title: "x".into(),
+            multi_part: false,
+            video,
+            cookies,
+        }
+    }
+
+    #[test]
+    fn audio_mode_keeps_legacy_format_pair() {
+        let joined = build_yt_dlp_args(&job(false, None)).join(" ");
+        assert!(joined.contains("-f 30280/ba"));
+        assert!(!joined.contains("--merge-output-format"));
+        assert!(!joined.contains("--cookies"));
+    }
+
+    #[test]
+    fn video_mode_uses_dash_merge_and_mp4_container() {
+        let joined = build_yt_dlp_args(&job(true, None)).join(" ");
+        assert!(joined.contains("-f bv*+ba/b --merge-output-format mp4"));
+        assert!(!joined.contains("30280"));
+        // 输出模板扩展名保持 %(ext)s，由容器参数解析成 mp4
+        assert!(joined.contains(r"%(playlist_index)03d-%(title)s.%(ext)s"));
+    }
+
+    #[test]
+    fn archive_file_splits_by_mode() {
+        let audio = build_yt_dlp_args(&job(false, None)).join(" ");
+        assert!(audio.contains("archive.txt"));
+        assert!(!audio.contains("archive_video.txt"));
+        let video = build_yt_dlp_args(&job(true, None)).join(" ");
+        assert!(video.contains("archive_video.txt"));
+        assert_eq!(archive_file_name(false), "archive.txt");
+        assert_eq!(archive_file_name(true), "archive_video.txt");
+    }
+
+    #[test]
+    fn cookies_flag_follows_format_group() {
+        let args = build_yt_dlp_args(&job(true, Some("D:\\tools\\cookies.txt".into())));
+        let f_idx = args.iter().position(|a| a == "-f").unwrap();
+        let c_idx = args.iter().position(|a| a == "--cookies").unwrap();
+        assert_eq!(args[c_idx + 1], "D:\\tools\\cookies.txt");
+        // 视频模式格式组为 4 项（-f 值 + merge-output-format 值），cookies 紧随其后
+        assert_eq!(c_idx, f_idx + 4);
+    }
+
+    #[test]
+    fn audio_mode_with_cookies_inserts_after_pair() {
+        let args = build_yt_dlp_args(&job(false, Some("C:\\c.txt".into())));
+        let f_idx = args.iter().position(|a| a == "-f").unwrap();
+        let c_idx = args.iter().position(|a| a == "--cookies").unwrap();
+        assert_eq!(c_idx, f_idx + 2);
+        assert_eq!(args[c_idx + 1], "C:\\c.txt");
     }
 }

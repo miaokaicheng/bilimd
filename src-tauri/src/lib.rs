@@ -5,6 +5,7 @@ pub mod bili;
 pub mod commands;
 pub mod engine;
 mod queue;
+mod settings;
 
 use bili::client::BiliClient;
 use queue::{spawn_worker, Queue};
@@ -41,7 +42,10 @@ pub fn run() {
             commands::list_pages,
             commands::enqueue,
             commands::cancel_task,
-            commands::list_tasks
+            commands::list_tasks,
+            commands::get_settings,
+            commands::set_settings,
+            commands::check_login
         ])
         .run(tauri::generate_context!())
         .expect("error while running bilimd");

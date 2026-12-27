@@ -40,6 +40,8 @@ fn fake_cfg(script: &str) -> EngineConfig {
 /// @return DownloadJob
 /// @author mkc
 /// @date 2026-12-27 11:09:30
+/// @update mkc
+/// @updateDate 2026-12-27 15:12:40
 fn job_for(dir: &PathBuf) -> DownloadJob {
     DownloadJob {
         bvid: "BV1Zj411f7gF".into(),
@@ -47,6 +49,8 @@ fn job_for(dir: &PathBuf) -> DownloadJob {
         out_dir: dir.clone(),
         album_title: "t".into(),
         multi_part: false,
+        video: false,
+        cookies: None,
     }
 }
 

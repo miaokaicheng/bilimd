@@ -31,6 +31,8 @@ pub enum TaskState {
 /// @date 2026-12-27 11:21:05
 /// @update mkc
 /// @updateDate 2026-12-27 11:53:10
+/// @update mkc
+/// @updateDate 2026-12-27 15:09:48
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
@@ -41,6 +43,10 @@ pub struct Task {
     pub out_dir: PathBuf,
     pub multi_part: bool,
     pub convert_mp3: bool,
+    /// true 下载视频（mp4），false 下载音频（m4a）
+    pub video: bool,
+    /// 入队时从设置读取的 cookies 文件路径，随任务透传给引擎
+    pub cookies: Option<PathBuf>,
     pub state: TaskState,
     pub percent: f64,
     pub speed_bps: Option<f64>,
@@ -122,9 +128,11 @@ impl Queue {
     /// @param album_title 专辑名（同时是目录名的来源展示）
     /// @param out_dir 专辑目录
     /// @param pages 勾选页码
-    /// @param archived 启动时从 archive.txt 读出的已下集合
+    /// @param archived 启动时从对应模式 archive 文件读出的已下集合
     /// @param multi_part 视频本身是否多分P（决定命令行 parse-metadata，与勾选数量无关）
     /// @param convert_mp3 下载成功后是否逐文件转码 mp3（spec §9，默认关）
+    /// @param video true 走视频模式（DASH 合并 mp4），false 音频模式
+    /// @param cookies cookies.txt 路径，None 不带；随任务透传给引擎
     /// @return 新任务 id（M1 恒为单任务）
     /// @author mkc
     /// @date 2026-12-27 11:21:05
@@ -132,6 +140,8 @@ impl Queue {
     /// @updateDate 2026-12-27 11:53:10
     /// @update mkc
     /// @updateDate 2026-12-27 12:00:31
+    /// @update mkc
+    /// @updateDate 2026-12-27 15:09:48
     pub fn enqueue(
         &self,
         bvid: &str,
@@ -141,6 +151,8 @@ impl Queue {
         archived: &HashSet<(String, u32)>,
         multi_part: bool,
         convert_mp3: bool,
+        video: bool,
+        cookies: Option<PathBuf>,
     ) -> Vec<i64> {
         let kept: Vec<u32> = pages
             .iter()
@@ -158,6 +170,8 @@ impl Queue {
             out_dir: out_dir.to_path_buf(),
             multi_part,
             convert_mp3,
+            video,
+            cookies,
             state: if all_skipped { TaskState::Skipped } else { TaskState::Pending },
             percent: if all_skipped { 100.0 } else { 0.0 },
             speed_bps: None,
@@ -274,6 +288,8 @@ impl Queue {
 /// @updateDate 2026-12-27 11:53:10
 /// @update mkc
 /// @updateDate 2026-12-27 12:36:35
+/// @update mkc
+/// @updateDate 2026-12-27 15:09:48
 pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::UnboundedReceiver<i64>) {
     tauri::async_runtime::spawn(async move {
         while let Some(id) = rx.recv().await {
@@ -295,6 +311,8 @@ pub fn spawn_worker(app: tauri::AppHandle, q: Arc<Queue>, mut rx: mpsc::Unbounde
                 out_dir: task.out_dir.clone(),
                 album_title: task.album_title.clone(),
                 multi_part: task.multi_part,
+                video: task.video,
+                cookies: task.cookies.clone(),
             };
             // 条目序号 → 页码映射依据：-I 选择器由 format_page_ranges 排序去重生成，
             // yt-dlp 按该顺序逐条访问，故 item N of M 即此处排序去重后 pages[N-1]。
@@ -440,7 +458,7 @@ mod tests {
         for p in job_pages() {
             archived.insert(("BV1X".to_string(), p));
         }
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false, false, None);
         assert_eq!(ids.len(), 1);
         let t = q.get(ids[0]);
         assert_eq!(t.state, TaskState::Skipped);
@@ -451,7 +469,7 @@ mod tests {
         let q = Queue::new_for_test();
         let mut archived = std::collections::HashSet::new();
         archived.insert(("BV1X".to_string(), 2u32));
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false, false, None);
         let t = q.get(ids[0]);
         assert_eq!(t.pages, vec![1, 3]);
         assert_eq!(t.state, TaskState::Pending);
@@ -460,7 +478,7 @@ mod tests {
     #[test]
     fn cancel_pending_marks_failed_cancelled() {
         let q = Queue::new_for_test();
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, false);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, false, false, None);
         q.cancel(ids[0]);
         let t = q.get(ids[0]);
         assert_eq!(t.state, TaskState::Failed);
@@ -470,7 +488,7 @@ mod tests {
     #[test]
     fn try_begin_on_failed_task_returns_none() {
         let q = Queue::new_for_test();
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, false);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, false, false, None);
         q.cancel(ids[0]);
         assert!(q.try_begin(ids[0]).is_none());
         assert_eq!(q.get(ids[0]).state, TaskState::Failed);
@@ -479,8 +497,8 @@ mod tests {
     #[test]
     fn enqueue_carries_convert_mp3_flag() {
         let q = Queue::new_for_test();
-        let on = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, true);
-        let off = q.enqueue("BV1Y", "专辑", std::path::Path::new("D:\\tmp\\y"), &job_pages(), &Default::default(), true, false);
+        let on = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &Default::default(), true, true, false, None);
+        let off = q.enqueue("BV1Y", "专辑", std::path::Path::new("D:\\tmp\\y"), &job_pages(), &Default::default(), true, false, false, None);
         assert!(q.get(on[0]).convert_mp3);
         assert!(!q.get(off[0]).convert_mp3);
     }
@@ -493,7 +511,7 @@ mod tests {
         for p in job_pages() {
             archived.insert(("BV1X".to_string(), p));
         }
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, true);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, true, false, None);
         let t = q.get(ids[0]);
         assert_eq!(t.state, TaskState::Pending);
         assert_eq!(t.pages, job_pages());
@@ -507,9 +525,34 @@ mod tests {
         for p in job_pages() {
             archived.insert(("BV1X".to_string(), p));
         }
-        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false);
+        let ids = q.enqueue("BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(), &archived, true, false, false, None);
         let t = q.get(ids[0]);
         assert_eq!(t.state, TaskState::Skipped);
         assert_eq!(t.percent, 100.0);
+    }
+
+    #[test]
+    fn enqueue_carries_video_and_cookies() {
+        let q = Queue::new_for_test();
+        let ids = q.enqueue(
+            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
+            &Default::default(), true, false, true, Some(PathBuf::from("D:\\cookies.txt")),
+        );
+        let t = q.get(ids[0]);
+        assert!(t.video);
+        assert_eq!(t.cookies, Some(PathBuf::from("D:\\cookies.txt")));
+    }
+
+    #[test]
+    fn task_serializes_video_and_cookies_camel_case() {
+        let q = Queue::new_for_test();
+        let ids = q.enqueue(
+            "BV1X", "专辑", std::path::Path::new("D:\\tmp\\x"), &job_pages(),
+            &Default::default(), false, false, true, None,
+        );
+        let json = serde_json::to_value(q.get(ids[0])).unwrap();
+        assert_eq!(json["video"], serde_json::json!(true));
+        assert!(json.get("cookies").is_some());
+        assert_eq!(json["cookies"], serde_json::Value::Null);
     }
 }
