@@ -6,6 +6,7 @@ pub mod commands;
 pub mod engine;
 mod queue;
 mod settings;
+pub mod store;
 
 use bili::client::BiliClient;
 use queue::{spawn_worker, Queue};
