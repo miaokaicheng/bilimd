@@ -1,3 +1,4 @@
+pub mod client;
 pub mod types;
 
 use thiserror::Error;
