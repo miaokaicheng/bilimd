@@ -8,7 +8,6 @@ use std::sync::OnceLock;
 /// @author mkc
 /// @date 2026-12-27 11:00:11
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // 字段由 Task 6/7 下载流程填充消费
 pub struct DownloadJob {
     pub bvid: String,
     pub pages: Vec<u32>,
@@ -21,7 +20,7 @@ pub struct DownloadJob {
 ///
 /// @author mkc
 /// @date 2026-12-27 11:00:11
-#[allow(dead_code)] // 消费点在 Task 6/7 元数据标签写入
+#[allow(dead_code)] // 消费点在 Task 7 元数据标签写入
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartSplit {
     pub album: String,
@@ -46,7 +45,7 @@ fn part_re() -> &'static Regex {
 /// @return 拆分结果；不含标记时返回 None（单P视频走 %(title)s 不需要拆）
 /// @author mkc
 /// @date 2026-12-27 11:00:11
-#[allow(dead_code)] // 供 Task 6/7 预览与标签写入复用
+#[allow(dead_code)] // 供 Task 7 预览与标签写入复用
 pub fn split_part_title(full: &str) -> Option<PartSplit> {
     let cap = part_re().captures(full)?;
     Some(PartSplit {
@@ -109,7 +108,6 @@ fn push_range(out: &mut String, start: u32, end: u32) {
 /// @return 参数列表；archive 恒为 `<out_dir>\archive.txt`
 /// @author mkc
 /// @date 2026-12-27 11:00:11
-#[allow(dead_code)] // 消费点在 Task 6/7 下载进程启动
 pub fn build_yt_dlp_args(job: &DownloadJob) -> Vec<String> {
     let archive = job.out_dir.join("archive.txt");
     let output = if job.multi_part {

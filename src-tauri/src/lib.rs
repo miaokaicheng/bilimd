@@ -1,7 +1,6 @@
-mod bili;
-// 引擎能力由 Task 6/7 的 Tauri command 消费，此处先以私有模块挂入
-#[allow(dead_code)]
-mod engine;
+// 集成测试与后续 command 层通过 bilimd_app::{bili, engine} 公开路径消费
+pub mod bili;
+pub mod engine;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]

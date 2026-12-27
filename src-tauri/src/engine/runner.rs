@@ -1,0 +1,144 @@
+//! yt-dlp 子进程运行器：启动、逐行解析进度、取消杀进程与 `*.part` 残留清理。
+//!
+//! @author mkc
+//! @date 2026-12-27 11:11:40
+
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::args::{build_yt_dlp_args, DownloadJob};
+use super::progress::{parse_download_line, DownloadProgress};
+
+/// 引擎可执行与前置参数：测试注入假脚本，生产默认 `yt-dlp` 无前缀。
+///
+/// @author mkc
+/// @date 2026-12-27 11:11:40
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub program: String,
+    pub prefix_args: Vec<String>,
+}
+
+/// 默认配置：直接调用 PATH 上的 `yt-dlp`，不带前置参数。
+///
+/// @return 生产环境用的 EngineConfig
+/// @author mkc
+/// @date 2026-12-27 11:11:40
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self { program: "yt-dlp".into(), prefix_args: vec![] }
+    }
+}
+
+/// 运行器推给队列的事件：进度更新或任务收尾。
+///
+/// @author mkc
+/// @date 2026-12-27 11:11:40
+pub enum RunnerEvent {
+    Progress { task_id: i64, progress: DownloadProgress },
+    Finished { task_id: i64, result: Result<(), String> },
+}
+
+/// 启动唯一 yt-dlp 子进程并把进度事件推给队列；调用方保证全局只有一个 run 在飞。
+/// 启动前主动清理本专辑目录的 `*.part` 残留，避免同 id 重下互相干扰。
+///
+/// @param task_id 队列任务号，原样回写在事件里
+/// @param job 下载输入
+/// @param cfg 可执行与前置参数（测试注入假脚本用）
+/// @param cancel 置 true 后杀掉子进程并以 Err("已取消 …") 收尾
+/// @param tx 事件出口，接收端断开只停止转发不中断下载
+/// @author mkc
+/// @date 2026-12-27 11:11:40
+pub async fn run(
+    task_id: i64,
+    job: &DownloadJob,
+    cfg: &EngineConfig,
+    cancel: Arc<AtomicBool>,
+    tx: UnboundedSender<RunnerEvent>,
+) {
+    clean_part_files(&job.out_dir);
+    let mut cmd = tokio::process::Command::new(&cfg.program);
+    cmd.args(&cfg.prefix_args)
+        .args(build_yt_dlp_args(job))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        // tokio::process::Command 在 Windows 上自带 creation_flags，无需 std 扩展 trait
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(RunnerEvent::Finished { task_id, result: Err(format!("启动失败：{e}")) });
+            return;
+        }
+    };
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    let finish = loop {
+        tokio::select! {
+            maybe = lines.next_line() => match maybe {
+                Ok(Some(line)) => {
+                    if let Some(p) = parse_download_line(&line) {
+                        let _ = tx.send(RunnerEvent::Progress { task_id, progress: p });
+                    }
+                }
+                Ok(None) => break child.wait().await.ok(),
+                Err(_) => break None,
+            },
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = child.start_kill();
+                    let _ = tx.send(RunnerEvent::Finished {
+                        task_id,
+                        result: Err("已取消（子进程终止）".into()),
+                    });
+                    return;
+                }
+            }
+        }
+    };
+
+    match finish {
+        Some(status) if status.success() => {
+            let _ = tx.send(RunnerEvent::Finished { task_id, result: Ok(()) });
+        }
+        _ if cancel.load(Ordering::SeqCst) => {
+            let _ = tx.send(RunnerEvent::Finished {
+                task_id,
+                result: Err("已取消（子进程终止）".into()),
+            });
+        }
+        Some(status) => {
+            let _ = tx.send(RunnerEvent::Finished {
+                task_id,
+                result: Err(format!("yt-dlp 退出码 {:?}", status.code())),
+            });
+        }
+        None => {
+            let _ = tx.send(RunnerEvent::Finished { task_id, result: Err("读取子进程输出失败".into()) });
+        }
+    }
+}
+
+/// 删掉专辑目录里所有 `*.part` 残留（同目录任务已全局串行，不存在误删在途文件）。
+///
+/// @param dir 专辑输出目录；目录不存在时静默跳过
+/// @author mkc
+/// @date 2026-12-27 11:11:40
+fn clean_part_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        if e.path().extension().is_some_and(|x| x == "part") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}

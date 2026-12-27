@@ -7,8 +7,10 @@ use regex::Regex;
 use std::sync::OnceLock;
 
 /// 单行进度解析出的三元组。
+///
+/// @author mkc
+/// @date 2026-12-27 11:04:06
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)] // 消费点在 Task 6 runner
 pub struct DownloadProgress {
     pub percent: f64,
     pub speed_bps: Option<f64>,
@@ -36,7 +38,6 @@ fn line_re() -> &'static Regex {
 /// @return 进度三元组；非进度行返回 None
 /// @author mkc
 /// @date 2026-12-27 11:04:06
-#[allow(dead_code)] // 消费点在 Task 6 runner
 pub fn parse_download_line(line: &str) -> Option<DownloadProgress> {
     let cap = line_re().captures(line.trim_end())?;
     Some(DownloadProgress {

@@ -1,0 +1,133 @@
+//! 子进程运行器集成测试：用假 PowerShell 脚本冒充 yt-dlp，验证进度、成功收尾与取消杀进程。
+//!
+//! @author mkc
+//! @date 2026-12-27 11:09:30
+
+use std::path::PathBuf;
+use std::process::Command as StdCommand;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use bilimd_app::engine::args::DownloadJob;
+use bilimd_app::engine::runner::{run, EngineConfig, RunnerEvent};
+use tokio::sync::mpsc;
+
+/// 集成测试 fixture 目录（随 crate 源码走，不依赖运行位置）。
+///
+/// @return tests/fixtures 的绝对路径
+/// @author mkc
+/// @date 2026-12-27 11:09:30
+fn fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+/// 构造假引擎配置：program 指向 powershell，前置参数直接跑指定 fixture 脚本。
+///
+/// @param script fixture 脚本绝对路径
+/// @return 可注入 run 的 EngineConfig
+/// @author mkc
+/// @date 2026-12-27 11:09:30
+fn fake_cfg(script: &str) -> EngineConfig {
+    EngineConfig {
+        program: "powershell".into(),
+        prefix_args: vec!["-ExecutionPolicy".into(), "Bypass".into(), "-File".into(), script.into()],
+    }
+}
+
+/// 构造最小可运行的下载任务输入，输出目录指向临时目录。
+///
+/// @param dir 本次测试专属的输出目录
+/// @return DownloadJob
+/// @author mkc
+/// @date 2026-12-27 11:09:30
+fn job_for(dir: &PathBuf) -> DownloadJob {
+    DownloadJob {
+        bvid: "BV1Zj411f7gF".into(),
+        pages: vec![1],
+        out_dir: dir.clone(),
+        album_title: "t".into(),
+        multi_part: false,
+    }
+}
+
+/// 前置校验：本机 PowerShell 能跑 fixture，否则集成测试没有意义。
+///
+/// @author mkc
+/// @date 2026-12-27 11:09:30
+#[test]
+fn fake_script_runs() {
+    let out = StdCommand::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &fixture_dir().join("fake_ytdlp.ps1").display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+}
+
+/// 跑完整流程：先收到进度事件，进程 0 退出后收到 Ok 收尾。
+///
+/// @author mkc
+/// @date 2026-12-27 11:09:30
+#[tokio::test]
+async fn run_emits_progress_then_finished_ok() {
+    let dir = std::env::temp_dir().join("bilimd-runner-ok");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = fake_cfg(&fixture_dir().join("fake_ytdlp.ps1").display().to_string());
+    let job = job_for(&dir);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    run(1, &job, &cfg, Arc::new(AtomicBool::new(false)), tx).await;
+    let mut saw_progress = false;
+    let mut finished = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            RunnerEvent::Progress { .. } => saw_progress = true,
+            RunnerEvent::Finished { result, .. } => {
+                finished = Some(result);
+                break;
+            }
+        }
+    }
+    assert!(saw_progress, "未收到进度事件");
+    assert!(matches!(finished, Some(Ok(()))));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 300ms 后置取消位，runner 应在下一个 500ms 轮询点杀进程并报「已取消」。
+///
+/// @author mkc
+/// @date 2026-12-27 11:09:30
+#[tokio::test]
+async fn run_reports_cancelled_when_flag_set() {
+    let dir = std::env::temp_dir().join("bilimd-runner-cancel");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = fake_cfg(&fixture_dir().join("fake_ytdlp_slow.ps1").display().to_string());
+    let job = job_for(&dir);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c2 = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        c2.store(true, Ordering::SeqCst);
+    });
+    let started = std::time::Instant::now();
+    run(2, &job, &cfg, cancel, tx).await;
+    let elapsed = started.elapsed();
+    let mut err = None;
+    while let Some(ev) = rx.recv().await {
+        if let RunnerEvent::Finished { result, .. } = ev {
+            err = Some(result);
+            break;
+        }
+    }
+    let msg = err.unwrap().unwrap_err();
+    assert!(msg.contains("取消"), "期望取消文案，实际：{msg}");
+    // 取消应在秒级生效，而不是等慢脚本 30s 自然跑完
+    assert!(elapsed < std::time::Duration::from_secs(5), "取消未在 5s 内生效，实际耗时 {elapsed:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
