@@ -46,14 +46,18 @@ pub enum RunnerEvent {
 
 /// 启动唯一 yt-dlp 子进程并把进度事件推给队列；调用方保证全局只有一个 run 在飞。
 /// 启动前主动清理本专辑目录的 `*.part` 残留，避免同 id 重下互相干扰。
+/// 取消时先 `taskkill /T /F` 杀整棵进程树：`start_kill` 只杀直接子进程，yt-dlp 派生的 ffmpeg 会存活继续写文件。
 ///
 /// @param task_id 队列任务号，原样回写在事件里
 /// @param job 下载输入
 /// @param cfg 可执行与前置参数（测试注入假脚本用）
 /// @param cancel 置 true 后杀掉子进程并以 Err("已取消 …") 收尾
 /// @param tx 事件出口，接收端断开只停止转发不中断下载
+///
 /// @author mkc
 /// @date 2026-12-27 11:11:40
+/// @update mkc
+/// @updateDate 2026-12-27 11:16:11
 pub async fn run(
     task_id: i64,
     job: &DownloadJob,
@@ -83,6 +87,8 @@ pub async fn run(
 
     let stdout = child.stdout.take().expect("piped stdout");
     let mut lines = BufReader::new(stdout).lines();
+    // 取消轮询用 interval 而非每轮重建 sleep：进度行密集时 sleep 分支永远轮不到，取消延迟无上界
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
     let finish = loop {
         tokio::select! {
             maybe = lines.next_line() => match maybe {
@@ -94,8 +100,9 @@ pub async fn run(
                 Ok(None) => break child.wait().await.ok(),
                 Err(_) => break None,
             },
-            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+            _ = tick.tick() => {
                 if cancel.load(Ordering::SeqCst) {
+                    kill_process_tree(child.id());
                     let _ = child.start_kill();
                     let _ = tx.send(RunnerEvent::Finished {
                         task_id,
@@ -127,6 +134,29 @@ pub async fn run(
             let _ = tx.send(RunnerEvent::Finished { task_id, result: Err("读取子进程输出失败".into()) });
         }
     }
+}
+
+/// 杀掉子进程整棵进程树：`start_kill` 只杀直接子进程，yt-dlp 派生的 ffmpeg 等孙进程需 `taskkill /T /F` 兜底。
+/// 应用仅发 Windows，故不做 cfg 门控；进程已退出或 taskkill 失败一律静默容忍，后续 `start_kill` 仍会收尾。
+///
+/// @param pid 子进程 PID（`Child::id` 在进程已回收时返回 None，此时跳过）
+/// @author mkc
+/// @date 2026-12-27 11:16:11
+fn kill_process_tree(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd.status();
 }
 
 /// 删掉专辑目录里所有 `*.part` 残留（同目录任务已全局串行，不存在误删在途文件）。
