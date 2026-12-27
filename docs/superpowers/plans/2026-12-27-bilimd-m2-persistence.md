@@ -115,10 +115,12 @@
 - [ ] 2.2 实现；`cargo test` 全绿
 - [ ] 2.3 提交 `feat: 启动对账从 archive 回填曲目状态`
 
-### Task 3: track×kind 级调度器（queue 重写核心）
+### Task 3: track×kind 级调度器（queue 重写核心 + 命令层适配编译）
 
 **Files:**
 - Modify: `src-tauri/src/queue.rs`（重写为 DB 调度器；保留 runner 事件类型与 tools/post 调用方式）
+- Modify: `src-tauri/src/commands.rs`（最小适配：旧命令改调 Scheduler/Store 使 crate 编译通过；新命令 list_albums 等留 Task 4）
+- Modify: `src-tauri/src/lib.rs`（AppState 换 Scheduler + Store；setup 里先 open store/reconcile/reset，spawn_worker 暂沿用旧事件桥）
 
 **Interfaces:**
 - Consumes: Task 1/2 的 Store API、既有 engine（args/runner/post/tools）、bili client（danmaku/pagelist 已有）
@@ -156,10 +158,11 @@
 - [ ] 3.3 `cargo test` 全绿（旧队列测试改写为等价 DB 断言，不删语义）
 - [ ] 3.4 提交 `feat: track级DB调度器与归档行修复`
 
-### Task 4: 命令层与接线
+### Task 4: 命令层完整化与启动收尾
 
 **Files:**
-- Modify: `src-tauri/src/commands.rs`、`src-tauri/src/lib.rs`、`src-tauri/src/settings.rs`（删除，职责并入 store.settings）
+- Modify: `src-tauri/src/commands.rs`（新命令全集）、`src-tauri/src/lib.rs`（启动序终态）
+- Delete: `src-tauri/src/settings.rs`（职责已并入 store.settings；Task 3 期间其调用点已切到 store）
 
 **Interfaces:**
 - Consumes: Scheduler/Store 全 API
