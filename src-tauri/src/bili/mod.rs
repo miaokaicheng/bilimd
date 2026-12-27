@@ -5,6 +5,9 @@ use types::SourceKind;
 
 /// bili 模块对外错误类型，Display 为中文可读文案。
 /// 部分变体由后续探源/下载任务构造。
+///
+/// @author mkc
+/// @date 2026-12-27 10:53:59
 #[allow(dead_code)]
 #[derive(Debug, Error)]
 pub enum BiliError {
@@ -23,6 +26,9 @@ pub enum BiliError {
 }
 
 /// URL 解析结果：来源类型与主键。
+///
+/// @author mkc
+/// @date 2026-12-27 10:53:59
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSource {
     pub kind: SourceKind,
