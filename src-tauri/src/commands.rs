@@ -19,7 +19,7 @@ use crate::bili::client::NavInfo;
 use crate::bili::parse_source_url;
 use crate::bili::types::{ItemKind, PageInfo, ProbeResult, SourceItem, SourceKind};
 use crate::engine::post::{probe_page_heights, FfmpegConfig};
-use crate::queue::TaskView;
+use crate::queue::{AppSink, TaskView};
 use crate::settings::{self, Settings};
 use crate::store::{Kind, PageMeta, TaskOpts};
 use crate::AppState;
@@ -226,8 +226,9 @@ pub async fn check_login(state: State<'_, AppState>) -> Result<NavInfo, String> 
     state.bili.nav(cookie_path.as_deref()).await.map_err(|e| e.to_string())
 }
 
-/// 取消任务：未开跑的直接落库 cancelled；在途的置标志只杀当前页，后续任务不受影响。
+/// 取消任务：未开跑的走 queued 条件更新落库 cancelled；在途的置标志只杀当前页，后续任务不受影响。
 ///
+/// @param app 应用句柄（取消事件出口）
 /// @param state 应用共享状态
 /// @param task_id 任务号
 /// @return 恒为 Ok，取消结果经事件推送
@@ -235,9 +236,11 @@ pub async fn check_login(state: State<'_, AppState>) -> Result<NavInfo, String> 
 /// @date 2026-12-27 11:22:30
 /// @update mkc
 /// @updateDate 2026-12-27 16:12:00
+/// @update mkc
+/// @updateDate 2026-12-27 16:26:06
 #[tauri::command]
-pub async fn cancel_task(state: State<'_, AppState>, task_id: i64) -> Result<(), String> {
-    state.sched.cancel(task_id);
+pub async fn cancel_task(app: tauri::AppHandle, state: State<'_, AppState>, task_id: i64) -> Result<(), String> {
+    state.sched.cancel(&AppSink(app), task_id);
     Ok(())
 }
 

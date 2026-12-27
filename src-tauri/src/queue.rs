@@ -285,20 +285,38 @@ impl Scheduler {
         Ok(ids)
     }
 
-    /// 取消任务：在途（已注册取消标志）置标志只杀当前页；未开跑的直接落库 cancelled。
+    /// 取消任务：在途（已注册取消标志）置标志只杀当前页；queued 行走条件更新落库 cancelled
+    /// 并发状态事件。落库未命中时复核标志表——标志注册先于 queued→running 迁移，
+    /// begin 刚赢下迁移的场景必然能在标志表命中，置标志走杀进程路径；仍无标志即为终态行，历史不动。
     /// 后续 queued 任务不受影响（行级取消粒度）。
     ///
+    /// @param sink 事件出口（落库取消成功时发 state/queue 事件）
     /// @param task_id 任务 id
     /// @author mkc
     /// @date 2026-12-27 16:20:00
-    pub fn cancel(&self, task_id: i64) {
+    /// @update mkc
+    /// @updateDate 2026-12-27 16:26:06
+    pub fn cancel(&self, sink: &dyn TaskSink, task_id: i64) {
         if let Some(flag) = self.cancel_flags.lock().unwrap().get(&task_id).cloned() {
             flag.store(true, Ordering::SeqCst);
             return;
         }
-        let _ = self
-            .store
-            .set_task_state(task_id, TaskState::Cancelled, Some("已取消（尚未开始）"));
+        if self.store.cancel_queued(task_id).unwrap_or(false) {
+            if let Ok(Some(row)) = self.store.task_by_id(task_id) {
+                emit_state(
+                    sink,
+                    task_id,
+                    row.track_id,
+                    row.kind,
+                    ViewState::Cancelled,
+                    Some("已取消（尚未开始）".into()),
+                );
+            }
+            return;
+        }
+        if let Some(flag) = self.cancel_flags.lock().unwrap().get(&task_id).cloned() {
+            flag.store(true, Ordering::SeqCst);
+        }
     }
 
     /// 启动恢复：把库中全部 queued 任务按 id 升序推入唤醒通道。
@@ -1084,21 +1102,30 @@ mod tests {
 
     #[test]
     fn cancel_queued_only_kills_that_task() {
-        // 取消第 2 条：该行落库 cancelled，第 1、3 条仍 queued 且唤醒投递不受影响
+        // 取消第 2 条：该行条件更新落库 cancelled 并发状态事件，第 1、3 条仍 queued 且唤醒投递不受影响
         let db = tmp_db("cancel-queued");
         let dir = tmp_dir("cancel-queued");
         let store = Arc::new(Store::open(&db).unwrap());
         let album_id = seed_album(&store, "BV1Ca", &dir, 3);
         let (sched, _rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp.ps1"), FfmpegConfig::default());
         let ids = sched.enqueue(album_id, &[1, 2, 3], Kind::Audio, &opts_for(&dir)).unwrap();
-        sched.cancel(ids[1].0);
+        let sink = CollectSink::new();
+        sched.cancel(&sink, ids[1].0);
         let states: Vec<TaskState> = ids
             .iter()
             .map(|(t, _)| store.task_by_id(*t).unwrap().unwrap().state)
             .collect();
         assert_eq!(states, vec![TaskState::Queued, TaskState::Cancelled, TaskState::Queued]);
-        let err = store.task_by_id(ids[1].0).unwrap().unwrap().error.unwrap();
-        assert!(err.contains("取消"), "取消文案: {err}");
+        // 取消原因经事件送达，库内 error 不占用（该列留给失败语义）
+        let events = sink.payloads("task://state");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["state"], serde_json::json!("cancelled"));
+        assert_eq!(events[0]["taskId"], serde_json::json!(ids[1].0));
+        assert!(events[0]["error"].as_str().unwrap_or_default().contains("取消"));
+        assert_eq!(store.task_by_id(ids[1].0).unwrap().unwrap().error, None);
+        // 对已取消行再取消：不落库、不发事件，历史不动
+        sched.cancel(&sink, ids[1].0);
+        assert_eq!(sink.payloads("task://state").len(), 1);
         drop(sched);
         drop(store);
         cleanup_db(&db);
@@ -1154,7 +1181,7 @@ mod tests {
         })
         .await
         .expect("任务未进入 running");
-        sched.cancel(first);
+        sched.cancel(sink.as_ref(), first);
         tokio::time::timeout(std::time::Duration::from_secs(10), handle)
             .await
             .expect("exec 未在取消后收尾")
@@ -1186,7 +1213,10 @@ mod tests {
         let album_id = seed_album(&store, "BV1Sk", &dir, 1);
         let (sched, _rx) = Scheduler::with_cfg(store.clone(), fake_engine("fake_ytdlp_produce_audio.ps1"), FfmpegConfig::default());
         let ids = sched.enqueue(album_id, &[1], Kind::Audio, &opts_for(&dir)).unwrap();
-        sched.cancel(ids[0].0);
+        let cancel_sink = CollectSink::new();
+        sched.cancel(&cancel_sink, ids[0].0);
+        // 落库取消已生效：running 行直接跳过，标志表不残留、也不再补发事件
+        assert_eq!(cancel_sink.payloads("task://state").len(), 1);
         let sink = CollectSink::new();
         Scheduler::exec_task(&sched, &sink, None, ids[0].0).await;
         let row = store.task_by_id(ids[0].0).unwrap().unwrap();

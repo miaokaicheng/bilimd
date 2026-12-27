@@ -43,7 +43,7 @@ pub fn read_archive_set(path: &Path) -> HashSet<(String, u32)> {
 /// 判定与 read_archive_set 同解析口径：`bilibili <bvid>_p<page>` 与单P历史的裸行
 /// （`bilibili <bvid>` 按页 1 记账）都会被命中。仅调度器重跑「产物文件缺失」行时调用，
 /// 是 archive 唯一一处写路径；其余场景本文件对 archive 永远只读。
-/// 空行与畸形原样丢弃不做保留（下次 yt-dlp 追加会重建文件主体）。
+/// 空行与畸形行原样保留（不属于目标行，不参与改写）。
 ///
 /// @param path archive 文件路径；不存在视为无需修复
 /// @param bvid 视频号

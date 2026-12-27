@@ -533,7 +533,7 @@ impl Store {
     }
 
     /// 开工迁移：单条 UPDATE 原子完成 queued→running，同时 attempts+1、清空上轮错误与进度。
-    /// 与 cancel 的落库取消天然互斥——两者都只动 queued 行，后到者改动数为 0。
+    /// 与 cancel_queued 的落库取消天然互斥——两者都只动 queued 行，后到者改动数为 0。
     ///
     /// @param id 任务 id
     /// @return true 表示本调用完成了迁移；false 表示任务已不在 queued（已取消/已终态）
@@ -544,6 +544,23 @@ impl Store {
         let n = r(conn.execute(
             "UPDATE download_task SET state = 'running', error = NULL, progress = 0, speed_bps = NULL,
                     attempts = attempts + 1, updated_at = datetime('now')
+             WHERE id = ?1 AND state = 'queued'",
+            params![id],
+        ))?;
+        Ok(n > 0)
+    }
+
+    /// 取消落库：仅 queued 行翻 cancelled 的条件更新；running/终态行一律不动，历史不重写。
+    /// 与 begin_task 互斥——两者都只动 queued 行，后到者改动数为 0。
+    ///
+    /// @param id 任务 id
+    /// @return true 表示本调用完成了取消；false 表示任务已不在 queued（已开跑/已终态）
+    /// @author mkc
+    /// @date 2026-12-27 16:26:06
+    pub fn cancel_queued(&self, id: i64) -> Result<bool, String> {
+        let conn = self.lock();
+        let n = r(conn.execute(
+            "UPDATE download_task SET state = 'cancelled', updated_at = datetime('now')
              WHERE id = ?1 AND state = 'queued'",
             params![id],
         ))?;
@@ -1097,6 +1114,37 @@ mod tests {
         assert!(!store.begin_task(id).unwrap());
         assert_eq!(store.task_by_id(id).unwrap().unwrap().attempts, 1);
         assert_eq!(store.queued_task_ids().unwrap(), Vec::<i64>::new());
+        drop(store);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn cancel_queued_guarded() {
+        // 取消只吃 queued 行：一次成功后二次为 no-op；running/done 行不动、状态不改写
+        let path = tmp_db("cancel-queued");
+        let store = Store::open(&path).unwrap();
+        let album_id = store
+            .upsert_album("BV1Cq", "c", Path::new("D:/cq"), 3)
+            .unwrap();
+        let pages = [
+            PageMeta { page: 1, part: "P1".into(), cid: 1, duration: 0.0 },
+            PageMeta { page: 2, part: "P2".into(), cid: 2, duration: 0.0 },
+            PageMeta { page: 3, part: "P3".into(), cid: 3, duration: 0.0 },
+        ];
+        store.upsert_tracks(album_id, &pages).unwrap();
+        let tracks = store.list_tracks(album_id).unwrap();
+        let queued = store.insert_task(tracks[0].0.id, Kind::Audio, &TaskOpts::default()).unwrap();
+        let running = store.insert_task(tracks[1].0.id, Kind::Audio, &TaskOpts::default()).unwrap();
+        let done = store.insert_task(tracks[2].0.id, Kind::Audio, &TaskOpts::default()).unwrap();
+        assert!(store.begin_task(running).unwrap());
+        store.set_task_state(done, TaskState::Done, None).unwrap();
+        assert!(store.cancel_queued(queued).unwrap());
+        assert_eq!(store.task_by_id(queued).unwrap().unwrap().state, TaskState::Cancelled);
+        assert!(!store.cancel_queued(queued).unwrap());
+        assert!(!store.cancel_queued(running).unwrap());
+        assert_eq!(store.task_by_id(running).unwrap().unwrap().state, TaskState::Running);
+        assert!(!store.cancel_queued(done).unwrap());
+        assert_eq!(store.task_by_id(done).unwrap().unwrap().state, TaskState::Done);
         drop(store);
         cleanup_db(&path);
     }
