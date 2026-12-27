@@ -334,8 +334,8 @@ function toggleAll() {
 const phaseLabel: Record<DownloadPhase, string> = { video: '视频轨', audio: '音频轨', merge: '合并中' };
 
 /**
- * 任务队列行速率列文案：带阶段时显示「阶段 百分比 · 速率」，
- * 无阶段（音频模式与后置步骤）维持原有仅速率展示。
+ * 任务队列行速率列文案：视频模式带阶段时显示「阶段 百分比 · 速率」，
+ * 音频模式与后置步骤维持原有仅速率展示。
  *
  * @param t 队列任务
  * @return 该行的速率列文本；非下载中为空串
@@ -346,7 +346,7 @@ function queueCellText(t: TaskView): string {
 	if (t.state !== 'downloading') {
 		return '';
 	}
-	if (t.phase) {
+	if (t.video && t.phase) {
 		return `${phaseLabel[t.phase]} ${t.percent.toFixed(0)}% · ${formatSpeed(t.speedBps)}`;
 	}
 	return formatSpeed(t.speedBps);

@@ -249,6 +249,20 @@ mod tests {
     }
 
     #[test]
+    fn phase_uppercase_ext_is_video() {
+        assert_eq!(parse_phase_line("[download] Destination: D:\\Video\\x.f30080.MP4"), Some(Phase::Video));
+    }
+
+    #[test]
+    fn phase_media_ext_mid_name_uses_last_dot() {
+        // 文件名本身含媒体扩展名时仍按最后一个点后的扩展归类
+        assert_eq!(
+            parse_phase_line("[download] Destination: D:\\Video\\song.m4a video.f30080.mp4"),
+            Some(Phase::Video)
+        );
+    }
+
+    #[test]
     fn phase_audio_dest() {
         assert_eq!(parse_phase_line("[download] Destination: D:\\Video\\x.f30280.m4a"), Some(Phase::Audio));
     }
