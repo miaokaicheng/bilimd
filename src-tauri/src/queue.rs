@@ -754,6 +754,7 @@ async fn fetch_danmaku_page(
             if !ass_pre_existing {
                 std::fs::remove_file(&ass_file).ok();
             }
+            // 此处不回滚本轮 XML：XML 单独即为完整产物，重试重抓时由 pre_existing 规则保护既有文件
             return Err(format!("弹幕失败（{page}）：写入 ASS 文件出错：{e}"));
         }
     }

@@ -16,6 +16,9 @@ const SCROLL_LANES: usize = 14;
 const LANE_TOP_PX: u32 = 20;
 /// 相邻滚动轨道的纵向间距（px），略大于基准字号防止叠字。
 const LANE_GAP_PX: u32 = 30;
+/// 顶/底弹幕距画面边缘的留白（px）：ASS \pos 原点在左上、y 向下增长，
+/// \an8 锚文字顶边故顶部取小 y，\an2 锚文字底边故底部取 height 减小量。
+const FIXED_EDGE_PX: u32 = 20;
 
 /// 组装 ASS 全文：头部 Script Info / 单条 Danmaku 样式 / 逐条 Dialogue 事件。
 ///
@@ -61,21 +64,21 @@ fn dialogue_line(e: &DanmakuElem, index: usize, width: u32, height: u32) -> Stri
     let text = ass_escape(&e.content);
     match e.mode {
         5 => format!(
-            "Dialogue: 0,{}, {},Danmaku,,0,0,0,,{{\\an8\\pos({},{}){}{}}}{}",
+            "Dialogue: 0,{},{},Danmaku,,0,0,0,,{{\\an8\\pos({},{}){}{}}}{}",
             fmt_ass_time(start),
             fmt_ass_time(start + FIXED_DUR_S),
             width / 2,
-            height.saturating_sub(60),
+            FIXED_EDGE_PX,
             fs_tag,
             color_tag,
             text
         ),
         4 => format!(
-            "Dialogue: 0,{}, {},Danmaku,,0,0,0,,{{\\an2\\pos({},{}){}{}}}{}",
+            "Dialogue: 0,{},{},Danmaku,,0,0,0,,{{\\an2\\pos({},{}){}{}}}{}",
             fmt_ass_time(start),
             fmt_ass_time(start + FIXED_DUR_S),
             width / 2,
-            40,
+            height.saturating_sub(FIXED_EDGE_PX),
             fs_tag,
             color_tag,
             text
@@ -84,8 +87,9 @@ fn dialogue_line(e: &DanmakuElem, index: usize, width: u32, height: u32) -> Stri
             let y = LANE_TOP_PX + (index % SCROLL_LANES) as u32 * LANE_GAP_PX;
             // 文本宽粗估：每字符按字号计（CJK 为主的中文字幕近似全宽，偏保守多滚一点）
             let est_len_px = e.content.chars().count() as u32 * font;
+            // \an1 左对齐锚点：起点 x=width 时文字左缘贴在右屏外，整条完整入场
             format!(
-                "Dialogue: 0,{},{},Danmaku,,0,0,0,,{{\\move({},{},-{},{}){}{}}}{}",
+                "Dialogue: 0,{},{},Danmaku,,0,0,0,,{{\\an1\\move({},{},-{},{}){}{}}}{}",
                 fmt_ass_time(start),
                 fmt_ass_time(start + SCROLL_DUR_S),
                 width,
@@ -173,18 +177,19 @@ mod tests {
 
     #[test]
     fn scroll_dialogue_has_move_and_bgr_color() {
-        // 红色 FF0000 → ASS BGR 序 0000FF；起点右缘外、终点文本宽外左侧
+        // 红色 FF0000 → ASS BGR 序 0000FF；\an1 左锚 + 起点 x=width 完整入屏，终点左缘外
         let ass = build_ass(&[elem(1, 16711680, "飘过")], 1920, 1080);
-        assert!(ass.contains("Dialogue: 0,0:00:01.23,0:00:06.73,Danmaku,,0,0,0,,{\\move(1920,20,-50,20)\\c&H0000FF&}飘过"));
+        assert!(ass.contains("Dialogue: 0,0:00:01.23,0:00:06.73,Danmaku,,0,0,0,,{\\an1\\move(1920,20,-50,20)\\c&H0000FF&}飘过"));
     }
 
     #[test]
     fn top_and_bottom_use_fixed_pos_and_shorter_hold() {
+        // \pos 原点在左上：顶部 \an8 取小 y，底部 \an2 取 height−留白
         let top = build_ass(&[elem(5, 0xFFFFFF, "顶")], 1920, 1080);
-        assert!(top.contains("{\\an8\\pos(960,1020)\\c&HFFFFFF&}顶"));
+        assert!(top.contains("{\\an8\\pos(960,20)\\c&HFFFFFF&}顶"));
         assert!(top.contains("0:00:05.73"), "顶部停留 4.5s");
         let bottom = build_ass(&[elem(4, 0xFFFFFF, "底")], 1920, 1080);
-        assert!(bottom.contains("{\\an2\\pos(960,40)\\c&HFFFFFF&}底"));
+        assert!(bottom.contains("{\\an2\\pos(960,1060)\\c&HFFFFFF&}底"));
     }
 
     #[test]
