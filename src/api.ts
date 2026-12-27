@@ -5,6 +5,7 @@ export interface PageInfo {
 	page: number;
 	part: string;
 	duration: number;
+	cid: number;
 }
 
 export interface ProbeResult {
@@ -33,6 +34,8 @@ export interface TaskView {
 	multiPart: boolean;
 	convertMp3: boolean;
 	video: boolean;
+	height: number | null;
+	danmaku: boolean;
 	cookies: string | null;
 	state: 'pending' | 'downloading' | 'done' | 'failed' | 'skipped';
 	percent: number;
@@ -64,8 +67,10 @@ export function enqueue(
 	multiPart: boolean,
 	convertMp3: boolean = false,
 	video: boolean = false,
+	height: number | null = null,
+	danmaku: boolean = false,
 ): Promise<{ taskIds: number[] }> {
-	return invoke('enqueue', { bvid, albumTitle, outDir, pages, multiPart, convertMp3, video });
+	return invoke('enqueue', { bvid, albumTitle, outDir, pages, multiPart, convertMp3, video, height, danmaku });
 }
 
 export function getSettings(): Promise<Settings> {

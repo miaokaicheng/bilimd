@@ -24,6 +24,10 @@ const outRoot = ref('D:\\Music');
 const convertMp3 = ref(false);
 /** false=音频（m4a），true=视频（DASH 合并 mp4） */
 const video = ref(false);
+/** 视频分辨率上限：null=自动（不限制档），仅视频模式生效 */
+const videoHeight = ref<number | null>(null);
+/** 下载弹幕开关：仅视频模式生效，产物 XML 放在媒体文件旁 */
+const danmaku = ref(false);
 /** 已配置的 cookies.txt 绝对路径；null 表示未选择（匿名） */
 const cookiePath = ref<string | null>(null);
 /** 登录态检测流程：idle=未检测（无 cookies 文件），checking=请求中 */
@@ -166,10 +170,26 @@ async function start() {
 	}
 	const dir = `${outRoot.value.replace(/\\+$/, '')}\\${sanitize(albumTitle.value)}`;
 	try {
-		await enqueue(probedBvid.value, albumTitle.value, dir, [...checked.value], pages.value.length > 1, convertMp3.value && !video.value, video.value);
+		await enqueue(probedBvid.value, albumTitle.value, dir, [...checked.value], pages.value.length > 1, convertMp3.value && !video.value, video.value, video.value ? videoHeight.value : null, video.value && danmaku.value);
 		await refresh();
 	} catch (e) {
 		probeError.value = String(e);
+	}
+}
+
+/**
+ * 切换音频/视频下载模式：切回音频时清空视频专属选项（分辨率、弹幕），
+ * 防止隐藏的勾选状态被带进后续音频任务。
+ *
+ * @param v true=视频（mp4），false=音频（m4a）
+ * @author mkc
+ * @date 2026-12-27 13:56:00
+ */
+function switchMode(v: boolean) {
+	video.value = v;
+	if (!v) {
+		videoHeight.value = null;
+		danmaku.value = false;
 	}
 }
 
@@ -305,9 +325,19 @@ onBeforeUnmount(() => {
 					<input v-model="convertMp3" type="checkbox" :disabled="video" />
 					<span>转 mp3</span>
 				</label>
+				<select v-if="video" v-model="videoHeight" class="res-select" title="限制视频分辨率上限；登录态不足时自动回退可用最高档">
+					<option :value="null">自动</option>
+					<option :value="1080">1080P</option>
+					<option :value="720">720P</option>
+					<option :value="480">480P</option>
+				</select>
+				<label v-if="video" class="mp3" title="按分P抓取弹幕，存为 XML 放在媒体文件旁">
+					<input v-model="danmaku" type="checkbox" />
+					<span>下载弹幕</span>
+				</label>
 				<div class="seg" role="group" aria-label="下载模式">
-					<button class="seg-btn" :class="{ active: !video }" @click="video = false">音频</button>
-					<button class="seg-btn" :class="{ active: video }" @click="video = true">视频</button>
+					<button class="seg-btn" :class="{ active: !video }" @click="switchMode(false)">音频</button>
+					<button class="seg-btn" :class="{ active: video }" @click="switchMode(true)">视频</button>
 				</div>
 			</div>
 			<div class="import-row">
@@ -489,6 +519,25 @@ input:not([type='checkbox']):focus {
 input[type='checkbox'] {
 	accent-color: var(--primary);
 	margin: 0;
+}
+/* 分辨率下拉：与输入框同款边框与焦点环 */
+.res-select {
+	font: inherit;
+	flex: 0 0 auto;
+	height: 30px;
+	box-sizing: border-box;
+	padding: 0 6px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	background: var(--card);
+	color: var(--text);
+	cursor: pointer;
+	transition: border-color 0.15s, box-shadow 0.15s;
+}
+.res-select:focus {
+	outline: none;
+	border-color: var(--primary);
+	box-shadow: 0 0 0 2px rgb(39 189 81 / 18%);
 }
 
 /* 上：导入条 */
