@@ -421,7 +421,7 @@ onBeforeUnmount(() => {
 				</label>
 				<h2 class="section-title">分P<span class="badge">{{ pageKeyword ? filteredPages.length + '/' + pages.length : pages.length }}</span></h2>
 				<input v-model="pageKeyword" class="search" placeholder="搜索分P名 / 页码" :disabled="pages.length === 0" />
-				<button class="btn-primary" :disabled="checked.size === 0 || !probedBvid" @click="start">下载 {{ checked.size }} 首</button>
+				<button class="btn-primary" :disabled="checked.size === 0 || !probedBvid" @click="start">下载 {{ checked.size }} {{ video ? '个' : '首' }}</button>
 			</div>
 			<ul class="pages">
 				<li v-for="p in filteredPages" :key="p.page">
