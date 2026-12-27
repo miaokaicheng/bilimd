@@ -4,6 +4,8 @@
 //! @date 2026-12-27 11:22:30
 //! @update mkc
 //! @updateDate 2026-12-27 15:11:26
+//! @update mkc
+//! @updateDate 2026-12-27 14:06:58
 
 use std::path::PathBuf;
 
@@ -15,6 +17,7 @@ use crate::bili::parse_source_url;
 use crate::bili::types::{ItemKind, PageInfo, ProbeResult, SourceItem, SourceKind};
 use crate::engine::archive::read_archive_set;
 use crate::engine::args::archive_file_name;
+use crate::engine::post::{probe_page_heights, FfmpegConfig};
 use crate::queue::Task;
 use crate::settings::{self, Settings};
 use crate::AppState;
@@ -194,4 +197,21 @@ pub async fn cancel_task(state: State<'_, AppState>, task_id: i64) -> Result<(),
 #[tauri::command]
 pub fn list_tasks(state: State<'_, AppState>) -> Vec<Task> {
     state.queue.list()
+}
+
+/// 按需探测专辑目录内已归档视频产物的实际分辨率（Skipped 行不派发 worker，由此命令补显）。
+/// 只读不写：逐页按 `NNN-` 前缀定位视频文件跑 `ffmpeg -i`，探不到的页静默跳过。
+/// bvid 与 enqueue 入参对齐保留（前端复用行数据直接调用），目录内按页前缀定位文件，当前不消费。
+///
+/// @param bvid 视频 BV 号（保留入参，未使用）
+/// @param out_dir 专辑目录绝对路径
+/// @param pages 勾选页码
+/// @return (页码, 高度 px) 列表；目录不可读或无产物返回空
+/// @author mkc
+/// @date 2026-12-27 14:06:58
+#[tauri::command]
+pub async fn probe_resolutions(bvid: String, out_dir: String, pages: Vec<u32>) -> Vec<(u32, u32)> {
+    let _ = bvid;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    probe_page_heights(&PathBuf::from(out_dir), &pages, &FfmpegConfig::default(), &cancel).await
 }

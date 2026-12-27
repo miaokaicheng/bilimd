@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::bili::client::BiliClient;
 use crate::bili::danmaku::{danmaku_plan, xml_file_name};
 use crate::engine::args::DownloadJob;
-use crate::engine::post::{collect_mp3_sources, convert_to_mp3, mp3_output_path};
+use crate::engine::post::{collect_mp3_sources, convert_to_mp3, mp3_output_path, probe_page_heights, FfmpegConfig};
 use crate::engine::runner::{run, EngineConfig, RunnerEvent};
 
 /// 任务状态机取值：排队 → 下载中 → 完成/失败，archive 全覆盖则直接跳过。
@@ -37,6 +37,8 @@ pub enum TaskState {
 /// @updateDate 2026-12-27 15:09:48
 /// @update mkc
 /// @updateDate 2026-12-27 17:49:40
+/// @update mkc
+/// @updateDate 2026-12-27 14:06:58
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
@@ -55,6 +57,8 @@ pub struct Task {
     pub height: Option<u32>,
     /// 下载成功后是否逐页抓取弹幕 XML；仅视频模式生效
     pub danmaku: bool,
+    /// 页码→产物实际视频高度（px）；视频任务下载成功后回填，音频任务恒为空
+    pub page_heights: Vec<(u32, u32)>,
     pub state: TaskState,
     pub percent: f64,
     pub speed_bps: Option<f64>,
@@ -89,6 +93,17 @@ struct StateEvent {
     task_id: i64,
     state: TaskState,
     error: Option<String>,
+}
+
+/// `task://resolution` 事件载荷：视频任务下载成功后的逐页实际高度。
+///
+/// @author mkc
+/// @date 2026-12-27 14:06:58
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolutionEvent {
+    task_id: i64,
+    page_heights: Vec<(u32, u32)>,
 }
 
 /// 进程内任务队列：全局串行执行（同时最多 1 个 yt-dlp），SQLite 版在 M2 替换。
@@ -154,6 +169,8 @@ impl Queue {
     /// @updateDate 2026-12-27 15:09:48
     /// @update mkc
     /// @updateDate 2026-12-27 17:50:12
+    /// @update mkc
+    /// @updateDate 2026-12-27 14:06:58
     pub fn enqueue(
         &self,
         bvid: &str,
@@ -188,6 +205,7 @@ impl Queue {
             cookies,
             height,
             danmaku,
+            page_heights: Vec::new(),
             state: if all_skipped { TaskState::Skipped } else { TaskState::Pending },
             percent: if all_skipped { 100.0 } else { 0.0 },
             speed_bps: None,
@@ -289,6 +307,19 @@ impl Queue {
             t.speed_bps = speed;
         }
     }
+
+    /// 回填任务逐页实际分辨率（list_tasks 快照即可携带，不触发事件）。
+    ///
+    /// @param id 任务号
+    /// @param page_heights (页码, 高度 px) 列表
+    /// @author mkc
+    /// @date 2026-12-27 14:06:58
+    fn set_page_heights(&self, id: i64, page_heights: &[(u32, u32)]) {
+        let mut tasks = self.tasks.lock().unwrap();
+        if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+            t.page_heights = page_heights.to_vec();
+        }
+    }
 }
 
 /// 消费队列 id 的工作协程：同一时刻只 run 一个子进程（spec §7.2）。
@@ -309,6 +340,8 @@ impl Queue {
 /// @updateDate 2026-12-27 15:09:48
 /// @update mkc
 /// @updateDate 2026-12-27 17:51:26
+/// @update mkc
+/// @updateDate 2026-12-27 14:06:58
 pub fn spawn_worker(
     app: tauri::AppHandle,
     q: Arc<Queue>,
@@ -389,7 +422,22 @@ pub fn spawn_worker(
             } else if result.is_ok() && task.video && task.danmaku {
                 result = fetch_task_danmaku(&app, &q, &bili, id, &task, &cancel).await;
             }
+            // 分辨率回显（仅视频且前序步骤未失败）：探测纯展示，探不到/中途取消只回传已得部分，
+            // 不改任务状态；已归档（Skipped）行的分辨率由前端按需调 probe_resolutions 命令补
+            let page_heights = if result.is_ok() && task.video {
+                let cfg = FfmpegConfig::default();
+                probe_page_heights(&task.out_dir, &task.pages, &cfg, &cancel).await
+            } else {
+                Vec::new()
+            };
             q.cancel_flags.lock().unwrap().remove(&id);
+            if !page_heights.is_empty() {
+                q.set_page_heights(id, &page_heights);
+                let _ = app.emit(
+                    "task://resolution",
+                    ResolutionEvent { task_id: id, page_heights: page_heights.clone() },
+                );
+            }
             if result.is_ok() {
                 // 成功后把本次页码补写进内存视图即可；文件行由 yt-dlp 自己追加
                 q.set_state(id, TaskState::Done, None);
@@ -674,6 +722,7 @@ mod tests {
         let json = serde_json::to_value(q.get(ids[0])).unwrap();
         assert_eq!(json["height"], serde_json::json!(720));
         assert_eq!(json["danmaku"], serde_json::json!(true));
+        assert_eq!(json["pageHeights"], serde_json::json!([]));
     }
 
     #[test]

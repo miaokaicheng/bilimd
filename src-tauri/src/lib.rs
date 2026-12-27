@@ -46,7 +46,8 @@ pub fn run() {
             commands::list_tasks,
             commands::get_settings,
             commands::set_settings,
-            commands::check_login
+            commands::check_login,
+            commands::probe_resolutions
         ])
         .run(tauri::generate_context!())
         .expect("error while running bilimd");
