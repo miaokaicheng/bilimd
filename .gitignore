@@ -32,3 +32,6 @@ dist-ssr
 /release.7z
 
 /*.zip
+
+# 设计/计划/验收文档仅本地保留
+/docs/
